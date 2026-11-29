@@ -16,12 +16,12 @@ Run Nokia Lumia 800 and Lumia 820 retail firmware, or a FLUID8660 development im
 | --- | --- | --- |
 | Lumia 800 RM-801 · 7.5 Tango (8773) and 7.8 (8862) | Both retail kernels reach setup and Start. Touch, navigation keys, Simplified Chinese and reboot with the same eMMC were tested. The graphical session uses a separate CERF process. | [Lumia 800 guide](docs/en/lumia800.md) |
 | FLUID8660 / QCDX · 8.0.9513.258 | Start, scrolling the app list and Calculator work. The optional navigation service handles Back and Start. The Shell acknowledges Search, but opening the search page is unverified. | [Build 9513 guide](docs/en/qcdx-9513.md) |
-| Lumia 820 RM-825 · 8.0.9903.10 | The stock disk reaches setup. Offline setup stops at Nokia warranty registration. A configured disk reaches Start and Calculator. Some Adreno drawing can still freeze the display. | [Lumia 820 guide](docs/en/lumia820.md) |
+| Lumia 820 RM-825 · 8.0.9903.10 | The stock disk reaches setup and stops offline at Nokia warranty registration. A disk with `SkipOOBE` enabled after app setup reaches Start, Calculator and the three navigation keys. Some Adreno drawing can still freeze the display. | [Lumia 820 guide](docs/en/lumia820.md) |
 | Windows Phone 8 SDK · x86 8.0.9903.10 | The SDK image reaches Start using stock PC emulation. | [SDK x86 guide](docs/en/sdk-x86.md) |
 
 ## Quick start
 
-For the three ARM guests, run the following from the repository root. The build downloads five pinned source archives. The two hardware tests can run as soon as QEMU is built.
+Install the Apple command line tools (`xcode-select --install`) if needed. For the three ARM guests, run the following from the repository root. The build downloads five pinned source archives. The two hardware tests can run as soon as QEMU is built. [Build options, Metal and QMP](docs/en/build.md)
 
 ```sh
 brew install python@3.12 ninja pkgconf glib pixman libpng libslirp
@@ -30,7 +30,7 @@ python3.12 tests/mdp4.py
 python3.12 tests/adreno225.py
 ```
 
-Follow the guide for your guest to prepare its image. For Lumia 800, also build the external peripherals. Then double-click the matching file in `launchers/` or run it from a terminal. For example, to launch Lumia 800 with Windows Phone 7.8 or FLUID8660 with build 9513, use the corresponding command below. [Build options, Metal and QMP](docs/en/build.md)
+Follow the guide for your guest to prepare its image. For Lumia 800, also build the external peripherals. Then double-click the matching file in `launchers/` or run it from a terminal. For example, to launch Lumia 800 with Windows Phone 7.8 or FLUID8660 with build 9513, use the corresponding command below.
 
 ```sh
 ./launchers/lumia800-wp78.command

@@ -9,7 +9,15 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "docs"
 FENCES = re.compile(r"^```(\w*)\n(.*?)^```[ \t]*$", re.M | re.S)
+HEADING = re.compile(r"^#{1,6}[ \t]+(.+?)[ \t]*$", re.M)
+MARKDOWN_IMAGE = re.compile(r"!\[([^\]\n]*)\]\(([^)\s]+)\)")
 MARKDOWN_LINK = re.compile(r"\[[^\]\n]*\]\(([^)\s]+)\)")
+
+
+def github_slug(heading):
+    cleaned = re.sub(r"`([^`]*)`", r"\1", heading.strip()).lower()
+    cleaned = re.sub(r"[^\w -]", "", cleaned)
+    return cleaned.replace(" ", "-")
 
 
 class Page(HTMLParser):
@@ -18,8 +26,9 @@ class Page(HTMLParser):
         text = path.read_text(encoding="utf-8")
         prose = FENCES.sub("", text)
         self.examples = [code.strip() for lang, code in FENCES.findall(text) if lang in ("sh", "text")]
+        self.anchors = {github_slug(title) for title in HEADING.findall(prose)}
         self.targets = MARKDOWN_LINK.findall(prose)
-        self.images = []
+        self.images = [(src, alt) for alt, src in MARKDOWN_IMAGE.findall(prose)]
         self.feed(prose)
 
     def handle_starttag(self, tag, attrs):
@@ -50,17 +59,33 @@ class DocumentationTests(unittest.TestCase):
                     local = set()
                     for target in page.targets:
                         url = urlsplit(target)
-                        if url.scheme or url.netloc or not url.path:
+                        if url.scheme or url.netloc:
                             continue
-                        dest = (path.parent / unquote(url.path)).resolve()
+                        dest = (path.parent / unquote(url.path)).resolve() if url.path else path
                         self.assertTrue(dest.is_relative_to(ROOT) and dest.exists(), target)
-                        local.add(dest)
+                        if url.fragment and dest.suffix == ".md":
+                            self.assertIn(unquote(url.fragment), Page(dest).anchors, target)
+                        if url.path:
+                            local.add(dest)
                     self.assertIn(other, local)
                     for src, description in page.images:
                         self.assertTrue(description.strip(), src)
                         screenshots.add((path.parent / src).resolve())
         self.assertTrue(screenshots)
         self.assertEqual(screenshots, set((DOCS / "screenshots").glob("*.png")))
+
+    def test_agents_context_pointers(self):
+        agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        pointers = [
+            target
+            for line in agents.splitlines()
+            if "→" in line
+            for target in re.findall(r"`([^`]+)`", line.split("→", 1)[1])
+        ]
+        self.assertTrue(pointers)
+        for rel in pointers:
+            dest = (ROOT / rel).resolve()
+            self.assertTrue(dest.is_relative_to(ROOT) and dest.exists(), rel)
 
 
 if __name__ == "__main__":

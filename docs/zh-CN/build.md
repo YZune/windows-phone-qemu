@@ -2,7 +2,9 @@
 
 [项目首页](../../README.zh-CN.md) · [English](../en/build.md)
 
-三种 ARM 客体共用为 Apple Silicon 构建的 QEMU。需要 Apple Clang、macOS SDK 和 Python 3.11 或更新版本。可使用 `xcode-select --install` 安装 Apple 命令行开发工具。以下命令均从仓库根目录运行。SDK 的 x86 镜像直接使用通用 QEMU。[SDK x86 指南](sdk-x86.md)
+三种 ARM 客体共用为 Apple Silicon 构建的 QEMU。构建器和固件提取脚本需要 Apple Clang、macOS SDK 以及 Python 3.11 或更新版本（macOS Command Line Tools 自带 Python 3.9，因此下面通过 Homebrew 安装并使用 `python@3.12`；启动器和 `qmp.py` 直接使用 `python3` 即可）。如需安装 Apple 命令行开发工具，请运行 `xcode-select --install`。以下命令均从仓库根目录运行。
+
+SDK 的 x86 镜像直接使用通用 QEMU。[SDK x86 指南](sdk-x86.md)
 
 ## 构建 QEMU 和 qemu-img
 
@@ -42,17 +44,19 @@ python3.12 -m unittest discover -s tests
 
 Lumia 800 指南还包含 CERF 外设的构建步骤。另两种 ARM 客体直接使用上面构建的 QEMU。[Lumia 800](lumia800.md) · [FLUID8660 build 9513](qcdx-9513.md) · [Lumia 820](lumia820.md)
 
-启动器会打印会话目录，其中包含 `qmp.sock`。另开终端，进入仓库根目录，将 `run` 改为实际会话目录。对于运行中的 WP8，以下命令可查询状态、把截图存入会话目录、向上滑动并结束会话。
+启动器会打印会话目录，其中包含 `qmp.sock`。另开终端，进入仓库根目录，将 `run` 改为实际会话目录。触屏坐标范围为 `480 × 800`（`0..479`、`0..799`），`shot` 只接受不带目录路径的纯 `.png` 文件名并保存在 `$run` 内。对于运行中的 WP8，以下命令可查询状态、保存截图、点击、向上滑动、发送按键（如 `esc`、`f2`、`f3`）并结束会话。
 
 ```sh
 run="runs/9513-EXAMPLE"
 python3 emulator/qmp.py "$run" status
 python3 emulator/qmp.py "$run" shot home.png
+python3 emulator/qmp.py "$run" tap 120 260
 python3 emulator/qmp.py "$run" swipe 240 650 240 180
+python3 emulator/qmp.py "$run" key f2
 python3 emulator/qmp.py "$run" quit
 ```
 
-Lumia 800 的截图取自主显示器。将 `run` 设为该机型的会话目录后运行以下命令。
+对于交互模式或 `--headless` 模式的 Lumia 800 会话，`status`、`tap`、`swipe`、`key`（含电源键 `f12`）和 `quit` 用法相同；由于 Lumia 800 只有单一显示控制台（不同于 WP8 独立的 `qcdx` 显示 ID），截图时需加上 `--device primary`。
 
 ```sh
 python3 emulator/qmp.py "$run" shot home.png --device primary

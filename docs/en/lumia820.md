@@ -2,13 +2,13 @@
 
 [Project home](../../README.md) · [简体中文](../zh-CN/lumia820.md)
 
-The Hong Kong retail image (`8.0.9903.10`) boots into first-time setup. Offline setup stops at the Nokia warranty step. The screenshot below shows the Traditional Chinese Start screen on a **previously configured local disk**. Calculator also ran on that disk. Some Adreno drawing operations can still stop the screen from updating.
+The Hong Kong retail image (`8.0.9903.10`) boots into first-time setup and stops offline at the Nokia warranty step. The screenshot below shows the Traditional Chinese Start screen on a **previously configured local disk**, where Calculator and the three navigation buttons also ran. Some Adreno drawing operations can still stop the screen from updating.
 
 <a href="../screenshots/lumia820-9903-start.png"><img src="../screenshots/lumia820-9903-start.png" height="300" alt="Traditional Chinese Start tiles and the three navigation buttons on a configured Lumia 820"></a>
 
 ## Restore the retail disk
 
-Build the shared ARM emulator and obtain an RM-825 `1232.2109.1242.1001` FFU you have permission to use. The Hong Kong FFU used here has SHA-256 `dd9b599f79f8a042716d4695ec92191d1a0d11293883ef76deafe20361f5902c`. Run `mkdir -p downloads guest/firmware`, place the FFU in `downloads/`, and supply the matching QCDX UEFI and NVRAM as `guest/firmware/QEMU_EFI-qcdx.fd` and `guest/firmware/nvram.fd`. [Build QEMU](build.md) · [QCDX file hashes](../../emulator/qcdx-9513/guest.sha256)
+Build the shared ARM emulator and obtain an RM-825 `1232.2109.1242.1001` FFU you have permission to use. The Hong Kong FFU used here has SHA-256 `dd9b599f79f8a042716d4695ec92191d1a0d11293883ef76deafe20361f5902c`. Run `mkdir -p downloads guest/firmware`, place the FFU in `downloads/`, and supply `guest/firmware/QEMU_EFI-qcdx.fd` and `guest/firmware/nvram.fd` from the FLUID8660 / QCDX image set (their SHA-256 digests are the two firmware entries in `guest.sha256`). [Build QEMU](build.md) · [Build 9513 guide](qcdx-9513.md) · [QCDX file hashes](../../emulator/qcdx-9513/guest.sha256)
 
 Run these commands from the repository root. The unpacker verifies the FFU’s block hashes and both GPTs before publishing a read-only sparse disk. The ACPI tool reads and checks the original DSDT, then uses `iasl` to build an SSDT for display, power and touch. Use new output paths for the initial extraction.
 
@@ -24,12 +24,14 @@ python3.12 emulator/lumia820/prepare_ssdt.py guest/images/lumia820-stock.raw \
 
 The AML from iASL `20260408` had SHA-256 `1569ec826a1806641201d6709191be6d19aacc707da668f9cac71f449aa805bd`.
 
-## Boot a configured disk
+## Boot a configured disk and controls
 
-If you already have a configured local overlay, place it at `runtime/lumia820-configured.qcow2` and keep its backing disk at the path recorded in the overlay. Launch normally to start a session on top of it.
+Offline first-time setup finishes installing bundled apps (`PrepinCompleted=1`) before stopping at the online Nokia warranty page. A `qcow2` overlay backed by `guest/images/lumia820-stock.raw` with the firmware’s `SkipOOBE` registry setting enabled after that point boots straight to Start (this repository does not generate or bundle a preconfigured overlay). If you have such a local overlay, place it at `runtime/lumia820-configured.qcow2` and keep its backing disk at the path recorded in the overlay.
 
 ```sh
 ./launchers/lumia820.command
 ```
 
-Each launch creates a separate disk layer and NVRAM copy under `runs/`. With `--fresh` the new layer uses the original retail disk. Add `--headless` for QMP inspection, or `--metal` to try the experimental renderer after building the shader. [Metal and QMP commands](build.md)
+Use the mouse to tap or drag on the `480 × 800` touchscreen. Both `--fresh` and configured sessions expose the Lumia HID-over-I²C buttons in the Cocoa window bar without an extra guest service: **Esc** goes back, **F2** opens Start, and **F3** opens Search.
+
+Each launch creates a separate disk layer and NVRAM copy under `runs/`. With `--fresh`, the new layer uses `guest/images/lumia820-stock.raw`. Add `--headless` for QMP inspection, or `--metal` to try the experimental renderer after building the shader. [Optional Metal renderer](build.md#optional-metal-renderer-for-windows-phone-8) · [QMP commands](build.md#start-a-guest-and-inspect-its-screen)

@@ -2,7 +2,9 @@
 
 [Project home](../../README.md) · [简体中文](../zh-CN/build.md)
 
-The ARM guests share one patched QEMU on Apple Silicon. Use Apple Clang, the macOS SDK and Python 3.11 or newer. Install the Apple command line tools with `xcode-select --install` if needed. Run the commands below from the repository root. The x86 SDK guest uses a stock QEMU package. [SDK x86 guide](sdk-x86.md)
+The ARM guests share one patched QEMU on Apple Silicon. The builder and firmware extractors require Apple Clang, the macOS SDK and Python 3.11 or newer (the commands below install Homebrew `python@3.12`, since macOS Command Line Tools ships Python 3.9; launchers and `qmp.py` work with `python3`). Install the Apple command line tools with `xcode-select --install` if needed, and run all commands from the repository root.
+
+The x86 SDK guest uses a stock QEMU package instead. [SDK x86 guide](sdk-x86.md)
 
 ## Build QEMU and qemu-img
 
@@ -42,17 +44,19 @@ The first two Python tests exercise MDP4 display commits and Adreno 225 context 
 
 The Lumia 800 guide includes the additional CERF build. The other two ARM guests use the QEMU build above. [Lumia 800](lumia800.md) · [FLUID8660 build 9513](qcdx-9513.md) · [Lumia 820](lumia820.md)
 
-The launchers print a session directory containing `qmp.sock`. In a second terminal at the repository root, set `run` to that directory. For a running WP8 guest, these commands query its state, save a PNG in the session directory, swipe up and close the session.
+The launchers print a session directory containing `qmp.sock`. In a second terminal at the repository root, set `run` to that directory. Coordinates span the `480 × 800` touchscreen (`0..479`, `0..799`), and `shot` accepts a bare `.png` filename saved inside `$run`. For a running WP8 guest, these commands query its state, save a screenshot, tap, swipe up, send a key (`esc`, `f2`, `f3`) and close the session.
 
 ```sh
 run="runs/9513-EXAMPLE"
 python3 emulator/qmp.py "$run" status
 python3 emulator/qmp.py "$run" shot home.png
+python3 emulator/qmp.py "$run" tap 120 260
 python3 emulator/qmp.py "$run" swipe 240 650 240 180
+python3 emulator/qmp.py "$run" key f2
 python3 emulator/qmp.py "$run" quit
 ```
 
-For Lumia 800, set `run` to its session directory and capture the primary display.
+For an interactive or `--headless` Lumia 800 session, `status`, `tap`, `swipe`, `key` (including `f12` for power) and `quit` work the same way. Pass `--device primary` when capturing screenshots, since Lumia 800 exposes a single display console rather than WP8’s `qcdx` display ID.
 
 ```sh
 python3 emulator/qmp.py "$run" shot home.png --device primary

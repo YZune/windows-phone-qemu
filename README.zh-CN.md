@@ -16,12 +16,12 @@
 | --- | --- | --- |
 | Lumia 800 RM-801 · 7.5 Tango（8773）和 7.8（8862） | 两版零售内核均可进入首次设置和磁贴主屏，已验证触控、导航键、简体中文和保留 eMMC 的重启。图形界面使用独立的 CERF 外设进程。 | [Lumia 800 指南](docs/zh-CN/lumia800.md) |
 | FLUID8660 / QCDX · 8.0.9513.258 | 可进入主屏、滑动应用列表并操作计算器。可选的导航服务支持返回和开始，Shell 已确认收到搜索请求，搜索页面仍待验证。 | [Build 9513 指南](docs/zh-CN/qcdx-9513.md) |
-| Lumia 820 RM-825 · 8.0.9903.10 | 原始盘可进入首次设置，离线时会停在 Nokia 保固登记。已配置的磁盘可进入主屏和计算器，部分 Adreno 绘制仍可能导致画面停止刷新。 | [Lumia 820 指南](docs/zh-CN/lumia820.md) |
+| Lumia 820 RM-825 · 8.0.9903.10 | 原始盘可进入首次设置，离线时会停在 Nokia 保固登记。完成应用预装并启用 `SkipOOBE` 的磁盘可进入主屏、计算器并使用三枚导航键；部分 Adreno 绘制仍可能导致画面停止刷新。 | [Lumia 820 指南](docs/zh-CN/lumia820.md) |
 | Windows Phone 8 SDK · x86 8.0.9903.10 | 使用通用 QEMU 的 PC 机型可进入 SDK 磁贴主屏。 | [SDK x86 指南](docs/zh-CN/sdk-x86.md) |
 
 ## 快速开始
 
-要运行上述三种 ARM 客体，请从仓库根目录执行以下命令。构建器会下载五个固定版本的源码包。构建好 QEMU 后，就能直接运行两项硬件测试。
+如尚未安装 Apple 命令行开发工具，请先运行 `xcode-select --install`。要运行上述三种 ARM 客体，请从仓库根目录执行以下命令。构建器会下载五个固定版本的源码包。构建好 QEMU 后，就能直接运行两项硬件测试。[构建选项、Metal 与 QMP](docs/zh-CN/build.md)
 
 ```sh
 brew install python@3.12 ninja pkgconf glib pixman libpng libslirp
@@ -30,7 +30,7 @@ python3.12 tests/mdp4.py
 python3.12 tests/adreno225.py
 ```
 
-按机型指南准备镜像。Lumia 800 还需要构建外设进程。之后可以在 `launchers/` 双击对应文件，也可以从终端运行。例如，启动 Lumia 800 的 Windows Phone 7.8 或 FLUID8660 的 build 9513，可分别使用以下命令。[构建选项、Metal 与 QMP](docs/zh-CN/build.md)
+按机型指南准备镜像。Lumia 800 还需要构建外设进程。之后可以在 `launchers/` 双击对应文件，也可以从终端运行。例如，启动 Lumia 800 的 Windows Phone 7.8 或 FLUID8660 的 build 9513，可分别使用以下命令。
 
 ```sh
 ./launchers/lumia800-wp78.command
