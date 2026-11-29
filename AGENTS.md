@@ -13,9 +13,13 @@ python3.12 -m unittest discover -s tests -v
 When modifying `emulator/qemu/build.py`, `emulator/qemu/sources.lock`, or `emulator/qemu/patches/`, rebuild into a fresh work directory and pass both qtest hardware checks before finishing:
 
 ```sh
-python3.12 emulator/qemu/build.py /tmp/wp-qemu-check
-python3.12 tests/mdp4.py
-python3.12 tests/adreno225.py
+(
+  wp_qemu_work="$(mktemp -d /tmp/wp-qemu-check.XXXXXX)" &&
+  python3.12 emulator/qemu/build.py "$wp_qemu_work" --runtime "$wp_qemu_work/runtime" &&
+  export WP8_TEST_QEMU="$wp_qemu_work/runtime/qemu-system-arm-wp" &&
+  python3.12 tests/mdp4.py &&
+  python3.12 tests/adreno225.py
+)
 ```
 
 ## Invariants
