@@ -1,49 +1,56 @@
 # Windows Phone on QEMU
 
-在 Apple Silicon Mac 上，用 QEMU 的 ARM 软件模拟器运行 Lumia 800 的 Windows Phone 7.5 / 7.8，以及两种 Windows Phone 8 镜像。仓库提供机型补丁、macOS 启动器、固件提取工具和硬件回归测试。运行系统需要自行准备有权使用的镜像。
+English · [简体中文](README.zh-CN.md)
 
-| 机型或镜像 | 系统版本 | 已观察到的行为 |
+Run Nokia Lumia 800 and Lumia 820 retail firmware, or a FLUID8660 development image, on an Apple Silicon Mac. This repository contains the QEMU patches, firmware preparation tools and macOS launchers. Bring a copy of the firmware or SDK image you have permission to use.
+
+| Lumia 800 · Windows Phone 7.8 | FLUID8660 · Windows Phone 8 | Lumia 820 · Windows Phone 8 |
+| :---: | :---: | :---: |
+| <a href="docs/screenshots/lumia800-8862-start.png"><img src="docs/screenshots/lumia800-8862-start.png" height="225" alt="Lumia 800 with Simplified Chinese Start tiles and the three navigation buttons"></a> | <a href="docs/screenshots/qcdx-9513-calculator.png"><img src="docs/screenshots/qcdx-9513-calculator.png" height="225" alt="Calculator showing 42 after entering 6 × 7 on build 9513"></a> | <a href="docs/screenshots/lumia820-9903-start.png"><img src="docs/screenshots/lumia820-9903-start.png" height="225" alt="Traditional Chinese Start tiles on a configured Hong Kong Lumia 820 disk"></a> |
+
+[Tango first-boot welcome screen](docs/screenshots/lumia800-8773-welcome.png) · [x86 SDK Start screen](docs/screenshots/sdk-x86-9903-start.png)
+
+## Choose a guest
+
+| Guest | Verified on Apple Silicon | Setup |
 | --- | --- | --- |
-| Nokia Lumia 800 RM-801 | 7.5 Tango · 8773、7.8 · 8862 | 从零售内核进入首次设置和磁贴主屏。两版都验证过简体中文、触控、导航键和保留 eMMC 的原窗口重启。图形界面需要独立的 CERF 外设进程。 |
-| FLUID8660 / QCDX | 8.0.9513.258 | 可进入主屏、滑动应用列表和操作计算器。导航适配层验证过返回和开始，搜索键请求得到 Shell 确认，搜索页面仍待验证。 |
-| Nokia Lumia 820 RM-825 | 8.0.9903.10 | 原始盘可进入首次设置。已完成配置的磁盘实测可进入主屏和计算器。离线首启会停在 Nokia 保固步骤，部分 Adreno 绘制仍可能导致画面停更。 |
+| Lumia 800 RM-801 · 7.5 Tango (8773) and 7.8 (8862) | Both retail kernels reach setup and Start. Touch, navigation keys, Simplified Chinese and reboot with the same eMMC were tested. The graphical session uses a separate CERF process. | [Lumia 800 guide](docs/en/lumia800.md) |
+| FLUID8660 / QCDX · 8.0.9513.258 | Start, scrolling the app list and Calculator work. The optional navigation service handles Back and Start. The Shell acknowledges Search, but opening the search page is unverified. | [Build 9513 guide](docs/en/qcdx-9513.md) |
+| Lumia 820 RM-825 · 8.0.9903.10 | The stock disk reaches setup. Offline setup stops at Nokia warranty registration. A configured disk reaches Start and Calculator. Some Adreno drawing can still freeze the display. | [Lumia 820 guide](docs/en/lumia820.md) |
+| Windows Phone 8 SDK · x86 8.0.9903.10 | The SDK image reaches Start using stock PC emulation. | [SDK x86 guide](docs/en/sdk-x86.md) |
 
-## 开始使用
+## Quick start
 
-先在仓库根目录构建宿主程序。下面的两项图形寄存器测试可以在没有手机镜像时运行。
+For the three ARM guests, run the following from the repository root. The build downloads five pinned source archives. The two hardware tests can run as soon as QEMU is built.
 
 ```sh
 brew install python@3.12 ninja pkgconf glib pixman libpng libslirp
-python3.12 scripts/build_qemu.py /tmp/wp-qemu-build
+python3.12 emulator/qemu/build.py /tmp/wp-qemu-build
 python3.12 tests/mdp4.py
 python3.12 tests/adreno225.py
 ```
 
-选择目标机型，按说明准备固件。Lumia 800 图形界面还需要构建外设进程。完成后可双击对应的 `.command`，也可以在终端运行。[构建说明](docs/build.md) · [各机型的镜像与启动步骤](docs/guests.md)
+Follow the guide for your guest to prepare its image. For Lumia 800, also build the external peripherals. Then double-click the matching file in `launchers/` or run it from a terminal. For example, to launch Lumia 800 with Windows Phone 7.8 or FLUID8660 with build 9513, use the corresponding command below. [Build options, Metal and QMP](docs/en/build.md)
 
 ```sh
-./"Start WP7.5 Tango Lumia 800.command"
-./"Start WP7 Lumia 800.command"
-./"Start WP8 9513.command"
-./"Start Lumia 820 Retail.command"
+./launchers/lumia800-wp78.command
+./launchers/qcdx-9513.command
 ```
 
-Lumia 800 默认复用各自的 eMMC，`--fresh` 可单独体验首次设置。WP8 ARM 启动器每次创建新的 qcow2 写入层和 NVRAM 副本，并打印本次运行目录。两种 WP8 ARM 配置默认使用软件渲染，Metal 可按需构建和启用。持有 Windows Phone 8 SDK 的读者也可以用通用 QEMU 运行 x86 对照镜像。[SDK x86 运行步骤](docs/guests.md#windows-phone-8-sdk--x86-对照)
+## Repository layout
 
-## 项目结构
-
-| 目录 | 内容 |
+| Location | What you will find |
 | --- | --- |
-| `patches/qemu/`、`scripts/` | QEMU 补丁应用顺序、上游版本与 SHA-256、构建入口 |
-| `tools/wp7-lumia800/` | 固件提取、内核探针、Lumia 800 机型补丁、QEMU 与 CERF 外设接口 |
-| `tools/lumia820/` | 将 RM-825 FFU 还原为磁盘，从该磁盘生成虚拟机的 ACPI 表 |
-| `tools/wp8/`、`tools/wp8-navigation/` | WP8 启动器和 9513 客体的 ARM 导航服务 |
-| `tools/ui.py`、`tests/` | QMP 截图与输入工具、无需客体系统的 QEMU 回归测试 |
+| [launchers/](launchers/) | macOS entry points named by guest, including the Lumia 800 kernel probe and the 9513 Metal launcher |
+| [emulator/](emulator/) | QEMU builder and ordered patches in `qemu/`, guest-specific code in `lumia800/`, `lumia820/` and `qcdx-9513/`, plus the shared WP8 launcher and QMP tool |
+| [docs/en/](docs/en/) · [docs/zh-CN/](docs/zh-CN/) · [docs/screenshots/](docs/screenshots/) | Build and guest guides in both languages, with original captures from emulator sessions |
+| [tests/](tests/) | Launcher tests, documentation checks and QEMU graphics register tests |
+| [licenses/](licenses/) | License texts and third-party notices |
 
-提交问题时，请写明机型、系统构建号、宿主 macOS 版本、渲染模式和复现步骤。涉及 GPU 寄存器的改动可用 `tests/` 中的 qtest 验证。公开日志请只摘录相关部分，磁盘写入层和完整运行目录可能含有个人设置。
+Local firmware goes in `guest/`, host executables in `runtime/`, and session disks and logs in `runs/`. When reporting a problem, include the guest build, macOS version, renderer and steps to reproduce. Share just the relevant log excerpt.
 
-## 许可
+## License
 
-项目自有脚本和文档采用 **GPL-2.0-or-later**。QEMU 补丁遵循对应上游文件的许可。Lumia 800 图形界面用到的 CERF 外设组件受 **CE Runtime Foundation License 1.1** 的用途限制，商业用途需向其权利人另行取得授权。手机系统、厂商固件和 SDK 的权利归各自权利人。[GPL 正文](LICENSE) · [第三方来源与许可范围](THIRD_PARTY.md)
+Original scripts, tests, the WP8 navigation service and documentation use **GPL-2.0-or-later**. QEMU patches follow the license of each upstream file. The optional Lumia 800 peripheral component is subject to the permitted uses and attribution requirements of the **CE Runtime Foundation License 1.1**. [GPL](LICENSE) · [Third-party sources and licenses](docs/en/third-party.md)
 
 Based on CE Runtime Foundation - [https://cerf.cx](https://cerf.cx)

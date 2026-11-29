@@ -1,0 +1,76 @@
+# Nokia Lumia 800 (RM-801) · Windows Phone 7.5 and 7.8
+
+[Project home](../../README.md) · [简体中文](../zh-CN/lumia800.md)
+
+QEMU TCG executes the original Windows CE kernel. For an interactive session, a separate CERF process provides the display, touch, interrupts and eMMC. Both tested retail builds reach first-time setup and Start, allow switching to Simplified Chinese and retain the language choice after reboot. Start by building the shared ARM emulator. [Build QEMU](build.md)
+
+| 7.5 Tango · 8773 | 7.8 · 8862 |
+| :---: | :---: |
+| <a href="../screenshots/lumia800-8773-welcome.png"><img src="../screenshots/lumia800-8773-welcome.png" height="275" alt="Dutch welcome screen with the Windows Phone logo on retail build 8773"></a> | <a href="../screenshots/lumia800-8862-start.png"><img src="../screenshots/lumia800-8862-start.png" height="275" alt="Windows Phone 7.8 Start screen in Simplified Chinese inside a QEMU window"></a> |
+| Dutch welcome screen on first boot | Simplified Chinese Start screen after setup |
+
+## Build the peripherals for interactive use
+
+Use CMake 3.25 or later, Ninja, nlohmann-json and libslirp 4.9 or later. The following commands fetch the pinned `libCerfCore` and its submodules, apply the hardware patch and install the helper. Run them from the repository root. The 7.8 kernel probe only needs QEMU and the extracted firmware. [CERF license](../../licenses/CERF-1.1.txt)
+
+```sh
+brew install cmake ninja nlohmann-json libslirp
+repo="$PWD"
+work=$(mktemp -d /tmp/wp-cerf.XXXXXX)
+git clone --no-checkout https://github.com/gweslab/libCerfCore.git "$work/core"
+git -C "$work/core" checkout --detach 6961cd1df1135bc08289a799ba8e5d027b42cc07
+git -C "$work/core" submodule update --init --recursive
+git -C "$work/core" apply "$repo/emulator/lumia800/peripherals/cerf-hardware.patch"
+cmake -S "$repo/emulator/lumia800/peripherals" -B "$work/obj" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCERF_SOURCE_DIR="$work/core" \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix nlohmann-json);$(brew --prefix libslirp)"
+cmake --build "$work/obj"
+cmake --install "$work/obj" --prefix "$repo/runtime/wp7-lumia800-peripherals"
+```
+
+Keep `cerf-peripherals` and `db.json` from the same build together. The launcher links each session’s data directory to this installation. The Cocoa window shows the CERF credit under **QEMU → About QEMU**.
+
+## Prepare and launch one firmware version
+
+Run `mkdir -p downloads/retail-wp7` and place your RM-801 retail ZIP there. The extractor checks the archive SHA-1, ESCO CRCs recorded in the Nokia VPL and NK partition bounds. Use a new output directory for extraction. The `--keep-esco` option retains the ESCO files needed by the graphical session.
+
+### Windows Phone 7.8 · France 059M405
+
+The expected ZIP SHA-1 is `c68bf66c8d1f3f509d5a9ed238a48500644078e1`. The extractor checks it by default.
+
+```sh
+python3.12 emulator/lumia800/prepare.py \
+  downloads/retail-wp7/RM801_059M405_1750.0823.8862.13110_040.zip \
+  guest/firmware/lumia800-wp7 --keep-esco
+./launchers/lumia800-wp78.command
+```
+
+### Windows Phone 7.5 Tango · Netherlands 059N6L4
+
+```sh
+python3.12 emulator/lumia800/prepare.py \
+  downloads/retail-wp7/RM801_059N6L4_1750.0805.8773.12220_004.zip \
+  guest/firmware/lumia800-wp7-8773 \
+  --archive-sha1 1ea4bd9897cdb71f7c8bb9638f4d92b7db9f5d57 --keep-esco
+./launchers/lumia800-tango.command
+```
+
+On the test Mac, a first Tango boot with a fresh eMMC took about two and a half minutes to reach the Dutch welcome screen.
+
+## Controls and saved sessions
+
+Click or drag on the screen. **Esc** goes back, **F2** or **Home** opens Start, **F3** sends Search, and **F12** presses the power button to sleep or wake the phone.
+
+Each launcher reopens its own eMMC. Version 7.8 uses `runs/wp7-lumia800-retail/` and Tango uses `runs/wp7-lumia800-retail-8773/`. To try first-time setup with a separate disk, add `--fresh`. This headless example saves screenshots at 5 and 30 seconds and then exits.
+
+```sh
+./launchers/lumia800-wp78.command --fresh --headless --capture-at 5 30
+```
+
+To inspect early boot on 7.8, run the standalone probe. It records kernel checkpoints and registers in the printed session directory. [QMP screen capture](build.md)
+
+```sh
+./launchers/lumia800-probe.command --seconds 6
+```
+
+Based on CE Runtime Foundation - [https://cerf.cx](https://cerf.cx)

@@ -16,25 +16,40 @@ class LauncherTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve() / "project with spaces"
         self.root.mkdir()
-        for entry in ROOT.glob("*.command"):
-            shutil.copy2(entry, self.root)
-        for name in ("wp8/launch.py", "wp7-lumia800/launch.py", "wp7-lumia800/probe.py"):
-            dest = self.root / "tools" / name
+        shutil.copytree(ROOT / "launchers", self.root / "launchers")
+        for name in ("launch_wp8.py", "lumia800/launch.py", "lumia800/probe.py"):
+            dest = self.root / "emulator" / name
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ROOT / "tools" / name, dest)
+            shutil.copy2(ROOT / "emulator" / name, dest)
 
     def invoke(self, name, *args, check=True):
-        return subprocess.run([self.root / name, *args], cwd=self.root.parent, text=True,
+        return subprocess.run([self.root / "launchers" / name, *args], cwd=self.root.parent, text=True,
                               capture_output=True, check=check, timeout=10)
 
     def test_help_and_missing_inputs(self):
-        for entry in self.root.glob("*.command"):
-            with self.subTest(entry=entry.name):
-                self.assertIn("usage:", self.invoke(entry.name, "--help").stdout)
-                result = self.invoke(entry.name, check=False)
+        entries = {"lumia800-wp78", "lumia800-tango", "lumia800-probe", "lumia820",
+                   "qcdx-9513", "qcdx-9513-metal"}
+        self.assertEqual({p.stem for p in (self.root / "launchers").glob("*.command")}, entries)
+        for name in sorted(entries):
+            with self.subTest(launcher=name):
+                self.assertIn("usage:", self.invoke(name + ".command", "--help").stdout)
+                result = self.invoke(name + ".command", check=False)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("缺少", result.stderr)
+                self.assertIn(str(self.root / "runtime/qemu-system-arm-wp"), result.stderr)
                 self.assertFalse((self.root / "runs").exists())
+
+    def test_lumia800_launchers_select_their_firmware(self):
+        for name in ("qemu-system-arm-wp", "wp7-lumia800-peripherals/cerf-peripherals",
+                     "wp7-lumia800-peripherals/db.json"):
+            path = self.root / "runtime" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        for entry, folder in (("lumia800-wp78", "lumia800-wp7"), ("lumia800-tango", "lumia800-wp7-8773")):
+            with self.subTest(entry=entry):
+                result = self.invoke(entry + ".command", check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(str(self.root / "guest/firmware" / folder / "boot.esco"), result.stderr)
 
     def install_wp8_fixtures(self):
         for name in ("runtime/pc-bios/vgabios-stdvga.bin", "guest/firmware/QEMU_EFI-qcdx.fd",
@@ -63,7 +78,7 @@ class LauncherTests(unittest.TestCase):
 
     def test_9513_vhd_and_optional_navigation(self):
         self.install_wp8_fixtures()
-        entry = "Start WP8 9513.command"
+        entry = "qcdx-9513.command"
         qemu, navigation, fmt, base = self.session(entry, "sd.qcow2")
         self.assertEqual((fmt, base.name, navigation), ("vpc", "8070-M.vhd", None))
         self.assertIn("cocoa,show-cursor=on", qemu)
@@ -72,13 +87,13 @@ class LauncherTests(unittest.TestCase):
         _, navigation, fmt, base = self.session(entry, "sd.qcow2")
         self.assertEqual((fmt, base, navigation), ("qcow2", overlay, "1"))
         (self.root / "runtime/pc-bios/qcom-adreno-a2xx.metallib").touch()
-        qemu, _, fmt, _ = self.session("Start WP8 9513 Metal.command", "sd.qcow2", "--fresh", "--headless")
+        qemu, _, fmt, _ = self.session("qcdx-9513-metal.command", "sd.qcow2", "--fresh", "--headless")
         self.assertEqual((fmt, qemu[qemu.index("-display") + 1]), ("vpc", "none"))
         self.assertIn("qcom-mdp4-probe.metal=on", qemu)
 
     def test_820_stock_and_configured_disks(self):
         self.install_wp8_fixtures()
-        entry = "Start Lumia 820 Retail.command"
+        entry = "lumia820.command"
         overlay = self.root / "runtime/lumia820-configured.qcow2"
         overlay.touch()
         qemu, navigation, fmt, base = self.session(entry, "disk.qcow2")

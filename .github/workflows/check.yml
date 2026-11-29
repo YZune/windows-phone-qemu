@@ -3,7 +3,7 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  launchers:
+  source:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -12,6 +12,6 @@ jobs:
           git ls-files --cached --ignored --exclude-per-directory=.gitignore > "$RUNNER_TEMP/ignored"
           cat "$RUNNER_TEMP/ignored"
           test ! -s "$RUNNER_TEMP/ignored"
-          for entry in ./*.command tools/wp8-navigation/build.sh; do sh -n "$entry"; done
-          python3 -m compileall -q scripts tools tests
+          for entry in launchers/*.command emulator/qcdx-9513/build.sh; do sh -n "$entry"; done
+          python3 -m compileall -q emulator tests
           python3 -m unittest discover -s tests

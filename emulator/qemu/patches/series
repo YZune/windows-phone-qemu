@@ -1,0 +1,11 @@
+cocoa-phone-display.patch
+adreno-metal.patch
+cocoa-navigation.patch
+lumia820-hid.patch
+lumia820-adreno.patch
+qemu-aarch64-cssc.patch
+lumia820-navigation.patch
+lumia820-context-switch.patch
+lumia800-machine.patch
+lumia800-peripherals.patch
+cocoa-cerf-credits.patch
