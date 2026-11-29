@@ -1,0 +1,274 @@
+diff --git a/hw/input/qcom-msm8660-input.c b/hw/input/qcom-msm8660-input.c
+--- a/hw/input/qcom-msm8660-input.c
++++ b/hw/input/qcom-msm8660-input.c
+@@ -1,5 +1,5 @@
+ /*
+- * Experimental MSM8660 QUP/TLMM/Cypress TTSP input path.
++ * Qualcomm QUP/TLMM input for Cypress TTSP and Lumia HID-over-I2C panels.
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  *
+  * Register/tag definitions follow the public Linux i2c-qup, msm8660 pinctrl
+@@ -15,6 +15,7 @@
+ #include "qemu/bswap.h"
+ #include "qemu/module.h"
+ #include "qemu/timer.h"
++#include "standard-headers/linux/input-event-codes.h"
+ #include "ui/input.h"
+ #include "trace.h"
+ 
+@@ -27,11 +28,18 @@
+ #define RX_CAPACITY     512
+ #define REPORT_CAPACITY 64
+ 
+-typedef struct NativeTouchReport {
++typedef enum NativeReportKind {
++    NATIVE_REPORT_TOUCH,
++    NATIVE_REPORT_BUTTONS,
++} NativeReportKind;
++
++typedef struct NativeInputReport {
++    NativeReportKind kind;
+     uint16_t x;
+     uint16_t y;
+     bool down;
+-} NativeTouchReport;
++    uint8_t buttons;
++} NativeInputReport;
+ 
+ enum {
+     HID_DESCRIPTOR = 0x01,
+@@ -40,6 +48,11 @@
+     HID_COMMAND = 0x2c,
+     HID_DATA = 0x30,
+     HID_INPUT_LENGTH = 10,
++    HID_BUTTON_LENGTH = 7,
++    HID_BUTTON_REPORT = 9,
++    HID_BUTTON_START = 1 << 0,
++    HID_BUTTON_SEARCH = 1 << 1,
++    HID_BUTTON_BACK = 1 << 2,
+ };
+ 
+ static const uint8_t hid_report_descriptor[] = {
+@@ -59,6 +72,12 @@
+     0x75, 0x08, 0x95, 0x01, 0x81, 0x02, /* Contact count */
+     0x85, 0x02, 0x09, 0x55, 0x75, 0x08, 0x95, 0x01, 0xb1, 0x02,
+     0xc0,                                 /* Maximum contact count feature */
++    /* Desktop usage 0xee selects the Windows Phone keyboard class. */
++    0x05, 0x01, 0x09, 0xee, 0xa1, 0x01,
++    0x85, HID_BUTTON_REPORT, 0x05, 0x07,
++    0x09, 0x3b, 0x09, 0x3c, 0x09, 0x29, /* Start, Search, Back */
++    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02,
++    0x95, 0x1d, 0x81, 0x03, 0xc0,
+ };
+ 
+ static const uint8_t hid_descriptor[] = {
+@@ -130,9 +149,10 @@
+     bool contact;
+     bool input_dirty;
+     bool report_pending;
+-    NativeTouchReport reports[REPORT_CAPACITY];
++    NativeInputReport reports[REPORT_CAPACITY];
+     unsigned report_head;
+     unsigned report_count;
++    uint8_t phone_buttons;
+     QEMUTimer *report_timer;
+     int x;
+     int y;
+@@ -173,11 +193,16 @@
+     native_gpio_irq(s);
+ }
+ 
+-static void native_touch_publish(QcomNativeInputState *s,
+-                                 NativeTouchReport report)
++static void native_report_publish(QcomNativeInputState *s,
++                                  NativeInputReport report)
+ {
+     memset(s->touch_data, 0, TOUCH_PACKET);
+-    if (s->hid_over_i2c) {
++    if (report.kind == NATIVE_REPORT_BUTTONS) {
++        stw_le_p(s->touch_data, HID_BUTTON_LENGTH);
++        s->touch_data[2] = HID_BUTTON_REPORT;
++        s->touch_data[3] = report.buttons;
++        trace_qcom_native_button_report(report.buttons);
++    } else if (s->hid_over_i2c) {
+         stw_le_p(s->touch_data, HID_INPUT_LENGTH);
+         s->touch_data[2] = 1; /* Report ID */
+         s->touch_data[3] = report.down ? 3 : 0;
+@@ -193,7 +218,9 @@
+         s->touch_data[8] = 0x10; /* Contact 1, no second contact. */
+     }
+     s->report_pending = true;
+-    trace_qcom_native_touch_report(report.x, report.y, report.down);
++    if (report.kind == NATIVE_REPORT_TOUCH) {
++        trace_qcom_native_touch_report(report.x, report.y, report.down);
++    }
+     native_touch_ready(s, true);
+ }
+ 
+@@ -202,11 +229,11 @@
+     QcomNativeInputState *s = opaque;
+ 
+     if (!s->report_pending && s->report_count) {
+-        NativeTouchReport report = s->reports[s->report_head];
++        NativeInputReport report = s->reports[s->report_head];
+ 
+         s->report_head = (s->report_head + 1) % REPORT_CAPACITY;
+         s->report_count--;
+-        native_touch_publish(s, report);
++        native_report_publish(s, report);
+     }
+ }
+ 
+@@ -221,18 +248,19 @@
+     }
+ }
+ 
+-static void native_touch_enqueue(QcomNativeInputState *s,
+-                                 NativeTouchReport report)
++static void native_report_enqueue(QcomNativeInputState *s,
++                                  NativeInputReport report)
+ {
+     unsigned tail;
+ 
+     if (!s->report_pending && !s->report_count) {
+-        native_touch_publish(s, report);
++        native_report_publish(s, report);
+         return;
+     }
+-    if (s->report_count) {
++    if (s->report_count && report.kind == NATIVE_REPORT_TOUCH) {
+         tail = (s->report_head + s->report_count - 1) % REPORT_CAPACITY;
+-        if (s->reports[tail].down == report.down) {
++        if (s->reports[tail].kind == NATIVE_REPORT_TOUCH &&
++            s->reports[tail].down == report.down) {
+             /* Coalesce movement, while keeping press/release transitions. */
+             s->reports[tail] = report;
+             return;
+@@ -613,12 +641,41 @@
+     .valid.max_access_size = 4,
+ };
+ 
++static void native_phone_key(QcomNativeInputState *s, unsigned key, bool down)
++{
++    uint8_t button, buttons;
++
++    switch (key) {
++    case KEY_ESC:
++        button = HID_BUTTON_BACK;
++        break;
++    case KEY_F2:
++        button = HID_BUTTON_START;
++        break;
++    case KEY_F3:
++        button = HID_BUTTON_SEARCH;
++        break;
++    default:
++        return;
++    }
++    buttons = down ? s->phone_buttons | button : s->phone_buttons & ~button;
++    if (buttons != s->phone_buttons) {
++        s->phone_buttons = buttons;
++        native_report_enqueue(s, (NativeInputReport) {
++            .kind = NATIVE_REPORT_BUTTONS,
++            .buttons = buttons,
++        });
++    }
++}
++
+ static void native_input_event(DeviceState *dev, QemuConsole *src,
+                                 QemuInputEvent *event)
+ {
+     QcomNativeInputState *s = QCOM_NATIVE_INPUT(dev);
+ 
+-    if (event->type == INPUT_EVENT_KIND_ABS) {
++    if (event->type == INPUT_EVENT_KIND_KEY) {
++        native_phone_key(s, event->key.key, event->key.down);
++    } else if (event->type == INPUT_EVENT_KIND_ABS) {
+         if (event->abs.axis == INPUT_AXIS_X) {
+             s->x = event->abs.value;
+         } else if (event->abs.axis == INPUT_AXIS_Y) {
+@@ -648,12 +705,24 @@
+     if (s->invert_y) {
+         y = s->sensor_y_max - y;
+     }
+-    native_touch_enqueue(s, (NativeTouchReport) { x, y, s->contact });
++    native_report_enqueue(s, (NativeInputReport) {
++        .kind = NATIVE_REPORT_TOUCH,
++        .x = x,
++        .y = y,
++        .down = s->contact,
++    });
+ }
+ 
+ static const QemuInputHandler native_input_handler = {
+     .name = "MSM8660 Cypress TrueTouch",
+     .mask = INPUT_EVENT_MASK_ABS | INPUT_EVENT_MASK_BTN,
++    .event = native_input_event,
++    .sync = native_input_sync,
++};
++
++static const QemuInputHandler native_hid_input_handler = {
++    .name = "Lumia HID-over-I2C touchscreen and buttons",
++    .mask = INPUT_EVENT_MASK_KEY | INPUT_EVENT_MASK_ABS | INPUT_EVENT_MASK_BTN,
+     .event = native_input_event,
+     .sync = native_input_sync,
+ };
+@@ -673,6 +742,7 @@
+     s->hid_address_selected = false;
+     s->hid_reset_pending = false;
+     s->contact = s->input_dirty = false;
++    s->phone_buttons = 0;
+     s->report_pending = false;
+     s->report_head = s->report_count = 0;
+     timer_del(s->report_timer);
+@@ -694,7 +764,9 @@
+         return;
+     }
+     s->report_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, native_touch_next, s);
+-    s->input = qemu_input_handler_register(dev, &native_input_handler);
++    s->input = qemu_input_handler_register(dev, s->hid_over_i2c ?
++                                         &native_hid_input_handler :
++                                         &native_input_handler);
+ }
+ 
+ static void native_input_unrealize(DeviceState *dev)
+diff --git a/hw/input/trace-events b/hw/input/trace-events
+--- a/hw/input/trace-events
++++ b/hw/input/trace-events
+@@ -60,3 +60,4 @@
+ qcom_native_touch_command(unsigned int offset, uint8_t value) "offset=0x%x value=0x%x"
+ qcom_native_touch_read(unsigned int offset, unsigned int count, uint8_t mode) "offset=0x%x count=%u mode=0x%x"
+ qcom_native_touch_report(unsigned int x, unsigned int y, bool down) "x=%u y=%u down=%d"
++qcom_native_button_report(uint8_t buttons) "buttons=0x%x"
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -101,6 +101,7 @@
+ static bool swap_opt_cmd;
+ static const char *pending_display_id;
+ static bool phone_navigation;
++static bool retail_phone_navigation;
+ #define PHONE_NAV_HEIGHT 88
+ 
+ static CGInterpolationQuality zoom_interpolation = kCGInterpolationNone;
+@@ -778,7 +779,8 @@
+     NSUInteger request = phoneAction;
+     __block int targetX = -1;
+     with_bql(^{
+-        pixman_image_t *image = phone_surface_locked();
++        pixman_image_t *image = retail_phone_navigation ? NULL :
++                                phone_surface_locked();
+         if (image && key == KEY_F2 && phone_arrow_x(image, true) >= 0) {
+             return;
+         }
+@@ -2220,7 +2222,9 @@
+ 
+     COCOA_DEBUG("qemu_cocoa: cocoa_display_init\n");
+     pending_display_id = g_getenv("WP8_COCOA_DISPLAY");
+-    phone_navigation = g_strcmp0(g_getenv("WP8_COCOA_NAVIGATION"), "1") == 0;
++    const char *navigation = g_getenv("WP8_COCOA_NAVIGATION");
++    retail_phone_navigation = g_strcmp0(navigation, "retail") == 0;
++    phone_navigation = retail_phone_navigation || g_strcmp0(navigation, "1") == 0;
+ 
+     // Pull this console process up to being a fully-fledged graphical
+     // app with a menubar and Dock icon

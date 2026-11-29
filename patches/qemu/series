@@ -1,0 +1,11 @@
+patches/qemu/cocoa-phone-display.patch
+patches/qemu/adreno-metal.patch
+patches/qemu/cocoa-navigation.patch
+patches/qemu/lumia820-hid.patch
+patches/qemu/lumia820-adreno.patch
+patches/qemu/qemu-aarch64-cssc.patch
+patches/qemu/lumia820-navigation.patch
+patches/qemu/lumia820-context-switch.patch
+tools/wp7-lumia800/qemu-lumia800.patch
+tools/wp7-lumia800/interface/qemu-hardware.patch
+patches/qemu/cocoa-cerf-credits.patch

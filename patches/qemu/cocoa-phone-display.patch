@@ -1,0 +1,37 @@
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -99,6 +99,7 @@
+ static int cursor_hide = 1;
+ static int left_command_key_enabled = 1;
+ static bool swap_opt_cmd;
++static const char *pending_display_id;
+ 
+ static CGInterpolationQuality zoom_interpolation = kCGInterpolationNone;
+ static NSTextField *pauseLabel;
+@@ -1930,6 +1931,18 @@
+     NSAutoreleasePool * pool = [[NSAutoreleasePool alloc] init];
+ 
+     COCOA_DEBUG("qemu_cocoa: cocoa_refresh\n");
++    if (pending_display_id) {
++        QemuConsole *con = qemu_console_lookup_by_device_name(pending_display_id,
++                                                              0, NULL);
++        if (con) {
++            int index = qemu_console_get_index(con);
++            pending_display_id = NULL;
++            /* Switch outside the current display-listener iteration. */
++            dispatch_async(dispatch_get_main_queue(), ^{
++                with_bql(^{ [cocoaView selectConsoleLocked:index]; });
++            });
++        }
++    }
+     qemu_console_hw_update(dcl->con);
+ 
+     if (cbchangecount != [[NSPasteboard generalPasteboard] changeCount]) {
+@@ -1966,6 +1979,7 @@
+     NSAutoreleasePool * pool = [[NSAutoreleasePool alloc] init];
+ 
+     COCOA_DEBUG("qemu_cocoa: cocoa_display_init\n");
++    pending_display_id = g_getenv("WP8_COCOA_DISPLAY");
+ 
+     // Pull this console process up to being a fully-fledged graphical
+     // app with a menubar and Dock icon

@@ -1,0 +1,742 @@
+diff --git a/hw/arm/lumia800-bridge.h b/hw/arm/lumia800-bridge.h
+new file mode 100644
+index 0000000..09a316f
+--- /dev/null
++++ b/hw/arm/lumia800-bridge.h
+@@ -0,0 +1,423 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++static bool searay_bridge_transfer(int fd, void *buffer, size_t size, bool send)
++{
++    uint8_t *bytes = buffer;
++
++    while (size) {
++        ssize_t count = send ? write(fd, bytes, size) : read(fd, bytes, size);
++
++        if (count < 0 && errno == EINTR) {
++            continue;
++        }
++        if (count <= 0) {
++            return false;
++        }
++        bytes += count;
++        size -= count;
++    }
++    return true;
++}
++
++/* The original OAL publishes its saved collapse frame in the boot arguments. */
++#define SEARAY_COLLAPSE_CONTEXT_PA 0x000ff088
++#define SEARAY_SAVED_CPSR_WORD 19
++#define SEARAY_CPU_MODE_WORDS 20
++#define SEARAY_RETURN_FRAME_WORDS 11
++
++static bool searay_bridge_restore_cpu(SeaRayState *s)
++{
++    CPUState *cs = CPU(s->cpu);
++    CPUARMState *env = &s->cpu->env;
++    uint32_t frame = ldl_le_phys(&address_space_memory, SEARAY_COLLAPSE_CONTEXT_PA);
++    uint32_t words[SEARAY_CPU_MODE_WORDS + SEARAY_RETURN_FRAME_WORDS];
++    uint32_t cpsr, pc, mode;
++
++    for (unsigned i = 0; i < 2; i++) {
++        uint32_t count;
++
++        if (!frame || frame & 3 ||
++            cpu_memory_rw_debug(cs, frame, &count, sizeof(count), false)) {
++            return false;
++        }
++        count = le32_to_cpu(count);
++        if (count > 1024 || frame > UINT32_MAX - 4 * (count + 1)) {
++            return false;
++        }
++        frame += 4 * (count + 1);
++    }
++    if (frame > UINT32_MAX - sizeof(words) ||
++        cpu_memory_rw_debug(cs, frame, words, sizeof(words), false)) {
++        return false;
++    }
++
++    cpsr = le32_to_cpu(words[SEARAY_SAVED_CPSR_WORD]);
++    pc = le32_to_cpu(words[SEARAY_CPU_MODE_WORDS + 10]);
++    mode = cpsr & CPSR_M;
++    if (!pc || mode < ARM_CPU_MODE_USR || mode == ARM_CPU_MODE_HYP) {
++        return false;
++    }
++    cpsr = (cpsr & ~CPSR_T) | (pc & 1 ? CPSR_T : 0);
++    cpsr_write(env, cpsr, UINT32_MAX, CPSRWriteExceptionReturn);
++    for (unsigned reg = 4; reg <= 12; reg++) {
++        env->regs[reg] = le32_to_cpu(words[SEARAY_CPU_MODE_WORDS + reg - 4]);
++    }
++    env->regs[0] = 1; /* The firmware's resume entry returns from collapse. */
++    env->regs[13] = frame + sizeof(words);
++    env->regs[14] = le32_to_cpu(words[SEARAY_CPU_MODE_WORDS + 9]);
++    env->regs[15] = pc & (pc & 1 ? ~1u : ~3u);
++
++    if (!s->bridge_logged_warm_resume) {
++        qemu_log_mask(LOG_UNIMP, "Lumia 800: resumed from MSM8255 power "
++                      "collapse at 0x%08x\n", pc);
++        s->bridge_logged_warm_resume = true;
++    }
++    return true;
++}
++
++static void searay_bridge_tick(void *opaque);
++
++static bool searay_bridge_call(SeaRayState *s, enum Wp7Command command,
++                               uint32_t address, uint32_t size, uint32_t value,
++                               Wp7Reply *reply)
++{
++    CPUState *cs = CPU(s->cpu);
++    bool waiting = qatomic_read(&cs->halted) &&
++                   qatomic_read(&s->cpu->env.halt_reason) == HALT_WFI;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    Wp7Request request = {
++        .time_ns = MAX(now - s->bridge_epoch_ns, 0),
++        .command = command,
++        .address = address,
++        .size = size,
++        .value = value,
++        .cpu_flags = waiting ? WP7_CPU_WAITING : 0,
++    };
++    int64_t deadline;
++
++    if (s->bridge_fd < 0) {
++        return false;
++    }
++    if (!searay_bridge_transfer(s->bridge_fd, &request, sizeof(request), true) ||
++        !searay_bridge_transfer(s->bridge_fd, reply, sizeof(*reply), false)) {
++        error_report("Lost the Lumia 800 peripheral process");
++        close(s->bridge_fd);
++        s->bridge_fd = -1;
++        qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR, EXIT_FAILURE);
++        return false;
++    }
++
++    if (reply->interrupts & WP7_CPU_RESET) {
++        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++        return true;
++    }
++
++    if (waiting && (reply->interrupts & (WP7_CPU_WARM_RESUME | WP7_CPU_WAKE))) {
++        if ((reply->interrupts & WP7_CPU_WARM_RESUME) &&
++            !searay_bridge_restore_cpu(s)) {
++            error_report("Lumia 800 has an invalid saved power-collapse frame");
++            qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR, EXIT_FAILURE);
++            return false;
++        }
++        qatomic_set(&s->cpu->env.halt_reason, NOT_HALTED);
++        qatomic_set(&cs->halted, 0);
++        qemu_cpu_kick(cs);
++    }
++
++    s->cpu->env.cp15.c15_scorpion_irq_vector = reply->vector;
++    qemu_set_irq(s->cpu_irq, !!(reply->interrupts & WP7_IRQ));
++    qemu_set_irq(s->cpu_fiq, !!(reply->interrupts & WP7_FIQ));
++
++    /* Also poll for events posted by the peripheral process's workers. */
++    deadline = now + 4 * SCALE_MS;
++    if (reply->next_ns < INT64_MAX) {
++        deadline = MIN(deadline,
++                       MAX(now + 1, s->bridge_epoch_ns + reply->next_ns));
++    }
++    if (timer_expire_time_ns(s->bridge_timer) != deadline) {
++        timer_mod_ns(s->bridge_timer, deadline);
++    }
++    return true;
++}
++
++static void searay_bridge_reset(SeaRayState *s)
++{
++    DisplaySurface *surface = qemu_console_surface(s->bridge_console);
++    const struct timeval timeout = { .tv_sec = 15 };
++    const struct timeval no_timeout = { 0 };
++    Wp7Reply reply;
++    bool ok;
++
++    timer_del(s->bridge_timer);
++    s->bridge_epoch_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    s->bridge_pressed = false;
++    s->bridge_touch_changed = false;
++    s->bridge_logged_warm_resume = false;
++    memset(surface_data(surface), 0, WP7_FRAME_BYTES);
++    qemu_console_update(s->bridge_console, 0, 0, WP7_FRAME_WIDTH, WP7_FRAME_HEIGHT);
++
++    if (s->bridge_fd < 0) {
++        return;
++    }
++    setsockopt(s->bridge_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
++    ok = searay_bridge_call(s, WP7_RESET, 0, 0, 0, &reply);
++    if (!ok) {
++        return;
++    }
++    setsockopt(s->bridge_fd, SOL_SOCKET, SO_RCVTIMEO, &no_timeout, sizeof(no_timeout));
++    if (reply.status != WP7_OK) {
++        error_report("Lumia 800 peripherals rejected the reset request");
++        qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR, EXIT_FAILURE);
++        return;
++    }
++
++    /* The peripheral process has rewritten RAM outside of TCG. */
++    queue_tb_flush(CPU(s->cpu));
++}
++
++static void searay_bridge_tick(void *opaque)
++{
++    SeaRayState *s = opaque;
++    Wp7Reply reply;
++
++    searay_bridge_call(s, WP7_TICK, 0, 0, 0, &reply);
++}
++
++static MemTxResult searay_bridge_read(void *opaque, hwaddr addr, uint64_t *data,
++                                      unsigned size, MemTxAttrs attrs)
++{
++    SeaRayState *s = opaque;
++    Wp7Reply reply;
++
++    if (!searay_bridge_call(s, WP7_READ, addr + SEARAY_MMIO, size, 0, &reply) ||
++        reply.status != WP7_OK) {
++        *data = 0;
++        qemu_log_mask(LOG_UNIMP, "lumia800: unmapped read 0x%08" HWADDR_PRIx
++                      " (%u bytes)\n", addr + SEARAY_MMIO, size);
++        return MEMTX_DECODE_ERROR;
++    }
++    *data = reply.value;
++    return MEMTX_OK;
++}
++
++static MemTxResult searay_bridge_write(void *opaque, hwaddr addr, uint64_t data,
++                                       unsigned size, MemTxAttrs attrs)
++{
++    SeaRayState *s = opaque;
++    Wp7Reply reply;
++
++    if (!searay_bridge_call(s, WP7_WRITE, addr + SEARAY_MMIO, size, data, &reply) ||
++        reply.status != WP7_OK) {
++        qemu_log_mask(LOG_UNIMP, "lumia800: unmapped write 0x%08" HWADDR_PRIx
++                      " (%u bytes)\n", addr + SEARAY_MMIO, size);
++        return MEMTX_DECODE_ERROR;
++    }
++    return MEMTX_OK;
++}
++
++static const MemoryRegionOps searay_bridge_ops = {
++    .read_with_attrs = searay_bridge_read,
++    .write_with_attrs = searay_bridge_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static bool searay_bridge_update(void *opaque)
++{
++    SeaRayState *s = opaque;
++    Wp7Reply reply;
++    DisplaySurface *surface;
++
++    if (searay_bridge_call(s, WP7_FRAME, 0, 0, 0, &reply) && reply.value) {
++        surface = qemu_console_surface(s->bridge_console);
++        if (memcmp(surface_data(surface), s->bridge_frame, WP7_FRAME_BYTES)) {
++            memcpy(surface_data(surface), s->bridge_frame, WP7_FRAME_BYTES);
++            qemu_console_update(s->bridge_console, 0, 0, WP7_FRAME_WIDTH, WP7_FRAME_HEIGHT);
++        }
++    }
++    return true;
++}
++
++static const GraphicHwOps searay_bridge_graphics = {
++    .gfx_update = searay_bridge_update,
++};
++
++static void searay_bridge_key(SeaRayState *s, const QemuInputKeyEvent *event)
++{
++    unsigned button;
++    Wp7Reply reply;
++
++    switch (event->key) {
++    case KEY_ESC:
++        button = WP7_BACK;
++        break;
++    case KEY_F2:
++    case KEY_HOME:
++        button = WP7_START;
++        break;
++    case KEY_F3:
++        button = WP7_SEARCH;
++        break;
++    case KEY_F12:
++        button = WP7_POWER;
++        break;
++    default:
++        return;
++    }
++    searay_bridge_call(s, WP7_BUTTON, button, 0, event->down, &reply);
++}
++
++static void searay_bridge_pointer_event(DeviceState *device, QemuConsole *src,
++                                        QemuInputEvent *event)
++{
++    SeaRayState *s = SEARAY_MACHINE(qdev_get_machine());
++
++    switch (event->type) {
++    case INPUT_EVENT_KIND_KEY:
++        searay_bridge_key(s, &event->key);
++        break;
++    case INPUT_EVENT_KIND_ABS:
++        if (event->abs.axis == INPUT_AXIS_X) {
++            s->bridge_x = qemu_input_scale_axis(event->abs.value,
++                INPUT_EVENT_ABS_MIN, INPUT_EVENT_ABS_MAX, 0, WP7_FRAME_WIDTH - 1);
++        } else if (event->abs.axis == INPUT_AXIS_Y) {
++            s->bridge_y = qemu_input_scale_axis(event->abs.value,
++                INPUT_EVENT_ABS_MIN, INPUT_EVENT_ABS_MAX, 0, WP7_FRAME_HEIGHT - 1);
++        }
++        s->bridge_touch_changed = true;
++        break;
++    case INPUT_EVENT_KIND_BTN:
++        if (event->btn.button == INPUT_BUTTON_LEFT) {
++            s->bridge_pressed = event->btn.down;
++            s->bridge_touch_changed = true;
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static void searay_bridge_pointer_sync(DeviceState *device)
++{
++    SeaRayState *s = SEARAY_MACHINE(qdev_get_machine());
++    Wp7Reply reply;
++
++    if (s->bridge_touch_changed) {
++        s->bridge_touch_changed = false;
++        searay_bridge_call(s, WP7_TOUCH, s->bridge_x, s->bridge_y,
++                           s->bridge_pressed, &reply);
++    }
++}
++
++static const QemuInputHandler searay_bridge_pointer = {
++    .name = "Lumia 800 touchscreen",
++    .mask = INPUT_EVENT_MASK_ABS | INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_KEY,
++    .event = searay_bridge_pointer_event,
++    .sync = searay_bridge_pointer_sync,
++};
++
++static void searay_bridge_init(SeaRayState *s, MemoryRegion *system_memory)
++{
++    struct sockaddr_un address = { .sun_family = AF_UNIX };
++    Wp7Reply reply;
++    int fd;
++
++    if (!s->bridge_shared_file || !MACHINE(s)->memdev) {
++        error_report("Lumia 800 bridge requires shared-file and memory-backend");
++        exit(EXIT_FAILURE);
++    }
++    if (strlen(s->bridge_socket) >= sizeof(address.sun_path)) {
++        error_report("Lumia 800 peripheral socket path is too long");
++        exit(EXIT_FAILURE);
++    }
++    pstrcpy(address.sun_path, sizeof(address.sun_path), s->bridge_socket);
++    s->bridge_fd = socket(AF_UNIX, SOCK_STREAM, 0);
++    if (s->bridge_fd < 0 ||
++        connect(s->bridge_fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
++        error_report("Cannot connect to Lumia 800 peripheral process: %s",
++                     strerror(errno));
++        exit(EXIT_FAILURE);
++    }
++#ifdef SO_NOSIGPIPE
++    {
++        int enabled = 1;
++        setsockopt(s->bridge_fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
++    }
++#endif
++
++    fd = open(s->bridge_shared_file, O_RDONLY);
++    if (fd < 0) {
++        error_report("Cannot open Lumia 800 shared file: %s", strerror(errno));
++        exit(EXIT_FAILURE);
++    }
++    s->bridge_frame = mmap(NULL, WP7_FRAME_BYTES, PROT_READ, MAP_SHARED, fd,
++                          WP7_FRAME_OFFSET);
++    close(fd);
++    if (s->bridge_frame == MAP_FAILED) {
++        error_report("Cannot map Lumia 800 display: %s", strerror(errno));
++        exit(EXIT_FAILURE);
++    }
++
++    memory_region_init_ram_from_file(&s->imem, OBJECT(s), "msm8255.imem",
++        WP7_IMEM_SIZE, 0, RAM_SHARED, s->bridge_shared_file, WP7_IMEM_OFFSET,
++        &error_fatal);
++    memory_region_add_subregion(system_memory, SEARAY_IMEM, &s->imem);
++
++    memory_region_init_io(&s->mmio, OBJECT(s), &searay_bridge_ops, s,
++                          "msm8255.peripheral-link", SEARAY_MMIO_SIZE);
++    memory_region_add_subregion_overlap(system_memory, SEARAY_MMIO, &s->mmio, -1);
++
++    s->bridge_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, searay_bridge_tick, s);
++    s->bridge_epoch_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    if (!searay_bridge_call(s, WP7_HELLO, 0, 0, 0, &reply) ||
++        reply.status != WP7_OK || reply.value != WP7_PROTOCOL_VERSION) {
++        error_report("Lumia 800 peripheral handshake failed");
++        exit(EXIT_FAILURE);
++    }
++
++    s->bridge_console = qemu_graphic_console_create(NULL, 0,
++                                                   &searay_bridge_graphics, s);
++    qemu_console_resize(s->bridge_console, WP7_FRAME_WIDTH, WP7_FRAME_HEIGHT);
++    s->bridge_input = qemu_input_handler_register(NULL, &searay_bridge_pointer);
++}
++
++static char *searay_get_bridge_socket(Object *obj, Error **errp)
++{
++    return g_strdup(SEARAY_MACHINE(obj)->bridge_socket);
++}
++
++static void searay_set_bridge_socket(Object *obj, const char *value, Error **errp)
++{
++    SeaRayState *s = SEARAY_MACHINE(obj);
++    g_free(s->bridge_socket);
++    s->bridge_socket = g_strdup(value);
++}
++
++static char *searay_get_bridge_file(Object *obj, Error **errp)
++{
++    return g_strdup(SEARAY_MACHINE(obj)->bridge_shared_file);
++}
++
++static void searay_set_bridge_file(Object *obj, const char *value, Error **errp)
++{
++    SeaRayState *s = SEARAY_MACHINE(obj);
++    g_free(s->bridge_shared_file);
++    s->bridge_shared_file = g_strdup(value);
++}
++
++static void searay_bridge_finalize(SeaRayState *s)
++{
++    if (s->bridge_input) {
++        qemu_input_handler_unregister(s->bridge_input);
++    }
++    timer_free(s->bridge_timer);
++    if (s->bridge_frame && s->bridge_frame != MAP_FAILED) {
++        munmap(s->bridge_frame, WP7_FRAME_BYTES);
++        if (s->bridge_fd >= 0) {
++            close(s->bridge_fd);
++        }
++    }
++    g_free(s->bridge_socket);
++    g_free(s->bridge_shared_file);
++}
+diff --git a/hw/arm/lumia800-protocol.h b/hw/arm/lumia800-protocol.h
+new file mode 100644
+index 0000000..e883ed1
+--- /dev/null
++++ b/hw/arm/lumia800-protocol.h
+@@ -0,0 +1,72 @@
++/* Local Lumia 800 virtual hardware link. The wire format is little-endian. */
++#ifndef WP7_LUMIA800_PROTOCOL_H
++#define WP7_LUMIA800_PROTOCOL_H
++
++#include <stdint.h>
++
++#define WP7_PROTOCOL_VERSION 4
++#define WP7_BANK_SIZE (256u << 20)
++#define WP7_IMEM_OFFSET (2u * WP7_BANK_SIZE)
++#define WP7_IMEM_SIZE (256u << 10)
++#define WP7_FRAME_OFFSET (WP7_IMEM_OFFSET + WP7_IMEM_SIZE)
++#define WP7_FRAME_WIDTH 480u
++#define WP7_FRAME_HEIGHT 800u
++#define WP7_FRAME_BYTES (WP7_FRAME_WIDTH * WP7_FRAME_HEIGHT * 4u)
++#define WP7_SHARED_BYTES (WP7_FRAME_OFFSET + WP7_FRAME_BYTES)
++
++enum Wp7Command {
++    WP7_HELLO,
++    WP7_TICK,
++    WP7_READ,
++    WP7_WRITE,
++    WP7_FRAME,
++    WP7_TOUCH,
++    WP7_BUTTON,
++    WP7_STOP,
++    WP7_RESET,
++};
++
++enum Wp7Button {
++    WP7_BACK,
++    WP7_START,
++    WP7_SEARCH,
++    WP7_POWER,
++};
++
++enum Wp7CpuFlags {
++    WP7_CPU_WAITING = 1,
++};
++
++enum Wp7Interrupt {
++    WP7_IRQ = 1,
++    WP7_FIQ = 2,
++    WP7_CPU_WAKE = 4,
++    WP7_CPU_WARM_RESUME = 8,
++    WP7_CPU_RESET = 16,
++};
++
++enum Wp7Status {
++    WP7_OK,
++    WP7_UNMAPPED,
++    WP7_BAD_REQUEST,
++};
++
++typedef struct Wp7Request {
++    uint64_t time_ns;
++    uint32_t command;
++    uint32_t address;
++    uint32_t size;
++    uint32_t value;
++    uint32_t cpu_flags;
++    uint32_t reserved;
++} Wp7Request;
++
++typedef struct Wp7Reply {
++    uint64_t next_ns;
++    uint32_t status;
++    uint32_t interrupts;
++    uint32_t vector;
++    uint32_t value;
++} Wp7Reply;
++
++#endif
+diff --git a/hw/arm/lumia800.c b/hw/arm/lumia800.c
+index 0b014ea..2171410 100644
+--- a/hw/arm/lumia800.c
++++ b/hw/arm/lumia800.c
+@@ -3,6 +3,17 @@
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ #include "qemu/osdep.h"
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include "qemu/cutils.h"
++#include "exec/tb-flush.h"
++#include "qemu/timer.h"
++#include "system/runstate.h"
++#include "standard-headers/linux/input-event-codes.h"
++#include "ui/console.h"
++#include "ui/input.h"
++#include "lumia800-protocol.h"
+ #include "qapi/error.h"
+ #include "qemu/error-report.h"
+ #include "qemu/log.h"
+@@ -73,8 +84,25 @@ struct SeaRayState {
+     uint32_t npa_log_count;
+     GHashTable *logged_reads;
+     GHashTable *logged_writes;
++
++    char *bridge_socket;
++    char *bridge_shared_file;
++    int bridge_fd;
++    int64_t bridge_epoch_ns;
++    QEMUTimer *bridge_timer;
++    QemuConsole *bridge_console;
++    QemuInputHandlerState *bridge_input;
++    void *bridge_frame;
++    int bridge_x;
++    int bridge_y;
++    bool bridge_pressed;
++    bool bridge_touch_changed;
++    bool bridge_logged_warm_resume;
++    bool bridge_booted;
+ };
+ 
++#include "lumia800-bridge.h"
++
+ static uint32_t vic_pending(SeaRayVic *vic, unsigned bank)
+ {
+     return (vic->raw[bank] & ~vic->type[bank]) |
+@@ -657,13 +685,17 @@ static void searay_init(MachineState *machine)
+     s->cpu = ARM_CPU(cpu_create(machine->cpu_type));
+     s->cpu_irq = qdev_get_gpio_in(DEVICE(s->cpu), ARM_CPU_IRQ);
+     s->cpu_fiq = qdev_get_gpio_in(DEVICE(s->cpu), ARM_CPU_FIQ);
+-    s->vic_inputs = qemu_allocate_irqs(vic_set_input, s, VIC_LINES);
+     memory_region_init_alias(&s->bank0, OBJECT(s), "msm8255.bank0",
+                              machine->ram, 0, SEARAY_BANK_SIZE);
+     memory_region_init_alias(&s->bank1, OBJECT(s), "msm8255.bank1",
+                              machine->ram, SEARAY_BANK_SIZE, SEARAY_BANK_SIZE);
+     memory_region_add_subregion(system_memory, 0, &s->bank0);
+     memory_region_add_subregion(system_memory, SEARAY_BANK1, &s->bank1);
++    if (s->bridge_socket) {
++        searay_bridge_init(s, system_memory);
++        return;
++    }
++    s->vic_inputs = qemu_allocate_irqs(vic_set_input, s, VIC_LINES);
+     memory_region_init_ram(&s->imem, NULL, "msm8255.imem",
+                            SEARAY_IMEM_SIZE, &error_fatal);
+     memory_region_add_subregion(system_memory, SEARAY_IMEM, &s->imem);
+@@ -697,6 +729,21 @@ static void searay_finalize(Object *obj)
+     }
+     g_clear_pointer(&s->logged_reads, g_hash_table_unref);
+     g_clear_pointer(&s->logged_writes, g_hash_table_unref);
++    searay_bridge_finalize(s);
++}
++
++static void searay_machine_reset(MachineState *machine, ResetType type)
++{
++    SeaRayState *s = SEARAY_MACHINE(machine);
++
++    if (s->bridge_socket && type == RESET_TYPE_COLD) {
++        if (s->bridge_booted) {
++            searay_bridge_reset(s);
++        }
++        s->bridge_booted = true;
++    }
++    /* The loader restores the handoff code after the bridge clears RAM. */
++    qemu_devices_reset(type);
+ }
+ 
+ static void searay_class_init(ObjectClass *oc, const void *data)
+@@ -707,6 +754,7 @@ static void searay_class_init(ObjectClass *oc, const void *data)
+     mc->valid_cpu_types = cpus;
+     mc->desc = "Nokia Lumia 800 (Sea Ray, experimental Windows CE boot)";
+     mc->init = searay_init;
++    mc->reset = searay_machine_reset;
+     mc->default_cpu_type = ARM_CPU_TYPE_NAME("scorpion");
+     mc->max_cpus = 1;
+     mc->default_ram_size = 2 * SEARAY_BANK_SIZE;
+@@ -715,6 +763,10 @@ static void searay_class_init(ObjectClass *oc, const void *data)
+     mc->no_parallel = true;
+     mc->no_floppy = true;
+     mc->no_cdrom = true;
++    object_class_property_add_str(oc, "peripheral-socket",
++                                  searay_get_bridge_socket, searay_set_bridge_socket);
++    object_class_property_add_str(oc, "shared-file",
++                                  searay_get_bridge_file, searay_set_bridge_file);
+ }
+ 
+ static const TypeInfo searay_type = {
+diff --git a/target/arm/cpu.h b/target/arm/cpu.h
+index 68563eb..8cf41ad 100644
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -508,6 +508,11 @@ typedef struct CPUArchState {
+         uint32_t c15_power_diagnostic;
+         uint32_t c15_power_control; /* power control */
+         uint32_t c15_scorpion_irq_vector; /* Scorpion VIC pending vector. */
++        uint32_t c9_scorpion_lpm[32]; /* Local PMU counter controls. */
++        uint32_t c9_scorpion_pmu_context;
++        uint32_t c15_scorpion_region[4];
++        uint32_t c15_scorpion_avs_delay;
++        uint32_t c15_scorpion_avs_control;
+         uint64_t dbgbvr[16]; /* breakpoint value registers */
+         uint64_t dbgbcr[16]; /* breakpoint control registers */
+         uint64_t dbgwvr[16]; /* watchpoint value registers */
+@@ -1979,6 +1984,7 @@ enum arm_cpu_mode {
+ #define ARM_VFP_FPEXC   8
+ #define ARM_VFP_FPINST  9
+ #define ARM_VFP_FPINST2 10
++#define ARM_VFP_SCORPION_PMRESR 11
+ /* These ones are M-profile only */
+ #define ARM_VFP_FPSCR_NZCVQC 2
+ #define ARM_VFP_VPR 12
+@@ -2214,6 +2220,7 @@ enum arm_features {
+     ARM_FEATURE_NEON_TRAPS,
+     /* Does the CPU implement CPACR.D32DIS ? */
+     ARM_FEATURE_D32DIS,
++    ARM_FEATURE_SCORPION_VENUM, /* Qualcomm Venum PMU region selection. */
+ };
+ 
+ static inline int arm_feature(const CPUARMState *env, int feature)
+diff --git a/target/arm/tcg/cpu32.c b/target/arm/tcg/cpu32.c
+index 957677a..6e8525d 100644
+--- a/target/arm/tcg/cpu32.c
++++ b/target/arm/tcg/cpu32.c
+@@ -286,6 +286,17 @@ static void cortex_a8_initfn(Object *obj)
+     define_arm_cp_regs(cpu, cortexa8_cp_reginfo);
+ }
+ 
++static uint64_t scorpion_lpm_read(CPUARMState *env, const ARMCPRegInfo *ri)
++{
++    return env->cp15.c9_scorpion_lpm[env->cp15.c9_pmselr & 31];
++}
++
++static void scorpion_lpm_write(CPUARMState *env, const ARMCPRegInfo *ri,
++                               uint64_t value)
++{
++    env->cp15.c9_scorpion_lpm[env->cp15.c9_pmselr & 31] = value;
++}
++
+ /* Cache lockdown is a write-only operation. TCG does not model cache lines. */
+ static const ARMCPRegInfo scorpion_maintenance_regs[] = {
+     { .name = "SCORPION_IMPDEF", .cp = 15, .crn = 15,
+@@ -293,6 +304,32 @@ static const ARMCPRegInfo scorpion_maintenance_regs[] = {
+       .type = ARM_CP_CONST | ARM_CP_NO_RAW | ARM_CP_OVERRIDE },
+     { .name = "SCORPION_L2_LOCK", .cp = 15, .crn = 9, .crm = 0,
+       .opc1 = 0, .opc2 = 6, .access = PL1_W, .type = ARM_CP_NOP },
++    { .name = "SCORPION_LPM", .cp = 15, .crn = 9, .crm = 15,
++      .opc1 = 0, .opc2 = 0, .access = PL1_RW, .type = ARM_CP_NO_RAW,
++      .readfn = scorpion_lpm_read, .writefn = scorpion_lpm_write },
++    { .name = "SCORPION_PMU_CONTEXT", .cp = 15, .crn = 9, .crm = 15,
++      .opc1 = 0, .opc2 = 2, .access = PL1_RW,
++      .fieldoffset = offsetof(CPUARMState, cp15.c9_scorpion_pmu_context) },
++    { .name = "SCORPION_PMRESR0", .cp = 15, .crn = 15, .crm = 0,
++      .opc1 = 0, .opc2 = 0, .access = PL1_RW, .type = ARM_CP_OVERRIDE,
++      .fieldoffset = offsetof(CPUARMState, cp15.c15_scorpion_region[0]) },
++    { .name = "SCORPION_PMRESR1", .cp = 15, .crn = 15, .crm = 0,
++      .opc1 = 1, .opc2 = 0, .access = PL1_RW, .type = ARM_CP_OVERRIDE,
++      .fieldoffset = offsetof(CPUARMState, cp15.c15_scorpion_region[1]) },
++    { .name = "SCORPION_PMRESR2", .cp = 15, .crn = 15, .crm = 0,
++      .opc1 = 2, .opc2 = 0, .access = PL1_RW, .type = ARM_CP_OVERRIDE,
++      .fieldoffset = offsetof(CPUARMState, cp15.c15_scorpion_region[2]) },
++    { .name = "SCORPION_PMRESR_L2", .cp = 15, .crn = 15, .crm = 2,
++      .opc1 = 3, .opc2 = 0, .access = PL1_RW, .type = ARM_CP_OVERRIDE,
++      .fieldoffset = offsetof(CPUARMState, cp15.c15_scorpion_region[3]) },
++    { .name = "SCORPION_AVSDSCR", .cp = 15, .crn = 15, .crm = 0,
++      .opc1 = 7, .opc2 = 6, .access = PL1_RW, .type = ARM_CP_OVERRIDE,
++      .fieldoffset = offsetof(CPUARMState, cp15.c15_scorpion_avs_delay) },
++    { .name = "SCORPION_AVSCSR", .cp = 15, .crn = 15, .crm = 1,
++      .opc1 = 7, .opc2 = 7, .access = PL1_RW, .type = ARM_CP_OVERRIDE,
++      .fieldoffset = offsetof(CPUARMState, cp15.c15_scorpion_avs_control) },
++    { .name = "SCORPION_DBG_MAINTENANCE", .cp = 14, .crn = 1, .crm = 0,
++      .opc1 = 1, .opc2 = 4, .access = PL1_W, .type = ARM_CP_NOP },
+     { .name = "SCORPION_VIC_VECTOR", .cp = 15, .crn = 15, .crm = 0,
+       .opc1 = 7, .opc2 = 3, .access = PL1_R, .type = ARM_CP_OVERRIDE,
+       .fieldoffset = offsetof(CPUARMState, cp15.c15_scorpion_irq_vector) },
+@@ -305,6 +342,7 @@ static void scorpion_initfn(Object *obj)
+ 
+     cortex_a8_initfn(obj);
+     unset_feature(&cpu->env, ARM_FEATURE_DUMMY_C15_REGS);
++    set_feature(&cpu->env, ARM_FEATURE_SCORPION_VENUM);
+     cpu->dtb_compatible = "qcom,scorpion";
+     cpu->midr = 0x510f02d0;
+     cpu->ctr = 0x8003c003;
+diff --git a/target/arm/tcg/translate-vfp.c b/target/arm/tcg/translate-vfp.c
+index 0a87a01..a5dbc4c 100644
+--- a/target/arm/tcg/translate-vfp.c
++++ b/target/arm/tcg/translate-vfp.c
+@@ -826,6 +826,11 @@ static bool trans_VMSR_VMRS(DisasContext *s, arg_VMSR_VMRS *a)
+         }
+         ignore_vfp_enabled = true;
+         break;
++    case ARM_VFP_SCORPION_PMRESR:
++        if (IS_USER(s) || !arm_dc_feature(s, ARM_FEATURE_SCORPION_VENUM)) {
++            return false;
++        }
++        break;
+     case ARM_VFP_FPSCR:
+         break;
+     case ARM_VFP_FPEXC:
+@@ -871,6 +876,7 @@ static bool trans_VMSR_VMRS(DisasContext *s, arg_VMSR_VMRS *a)
+         case ARM_VFP_FPEXC:
+         case ARM_VFP_FPINST:
+         case ARM_VFP_FPINST2:
++        case ARM_VFP_SCORPION_PMRESR:
+             tmp = load_cpu_field(vfp.xregs[a->reg]);
+             break;
+         case ARM_VFP_FPSCR:
+@@ -918,6 +924,7 @@ static bool trans_VMSR_VMRS(DisasContext *s, arg_VMSR_VMRS *a)
+             break;
+         case ARM_VFP_FPINST:
+         case ARM_VFP_FPINST2:
++        case ARM_VFP_SCORPION_PMRESR:
+             tmp = load_reg(s, a->rt);
+             store_cpu_field(tmp, vfp.xregs[a->reg]);
+             break;

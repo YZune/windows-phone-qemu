@@ -1,0 +1,20 @@
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -1783,6 +1783,17 @@
+             @"Copyright" : copyright,
+         };
+     }
++    if (g_getenv("WP7_CERF_CREDITS")) {
++        NSString *url = @"https://cerf.cx";
++        NSString *notice = [@"Based on CE Runtime Foundation - " stringByAppendingString:url];
++        NSMutableAttributedString *credits = [[[NSMutableAttributedString alloc]
++            initWithString:notice] autorelease];
++        [credits addAttribute:NSLinkAttributeName value:[NSURL URLWithString:url]
++                        range:[notice rangeOfString:url]];
++        NSMutableDictionary *withCredits = [NSMutableDictionary dictionaryWithDictionary:options];
++        withCredits[NSAboutPanelOptionCredits] = credits;
++        options = withCredits;
++    }
+     [NSApp orderFrontStandardAboutPanelWithOptions:options];
+     [pool release];
+ }

@@ -1,0 +1,450 @@
+diff --git a/include/cerfcore/cpu/emulated_memory.h b/include/cerfcore/cpu/emulated_memory.h
+index 0c42eea..3fdbd23 100644
+--- a/include/cerfcore/cpu/emulated_memory.h
++++ b/include/cerfcore/cpu/emulated_memory.h
+@@ -24,6 +24,7 @@ public:
+     ~EmulatedMemory() override;
+ 
+     void OnReady() override;
++    static void SetExternalLumia800Memory(uint8_t* mapping);
+ 
+     static constexpr uint32_t PAGE_SIZE = 0x1000;
+ 
+diff --git a/include/cerfcore/execution/jit_runner.h b/include/cerfcore/execution/jit_runner.h
+index 62d8a84..51c78a4 100644
+--- a/include/cerfcore/execution/jit_runner.h
++++ b/include/cerfcore/execution/jit_runner.h
+@@ -21,6 +21,7 @@ public:
+ 
+     void OnShutdown() override;
+ 
++    void PreparePeripherals();
+     void Start();
+ 
+     void RegisterPreStartHook(std::function<void()> fn);
+@@ -60,6 +61,7 @@ private:
+     std::mutex              pause_mutex_;
+     std::condition_variable pause_cv_;
+ 
++    bool peripherals_ready_ = false;
+     CallbackList<> pre_start_hooks_;
+     CallbackList<> run_end_listeners_;
+ };
+diff --git a/src/cpu/emulated_memory.cpp b/src/cpu/emulated_memory.cpp
+index c1c0097..367c0ce 100644
+--- a/src/cpu/emulated_memory.cpp
++++ b/src/cpu/emulated_memory.cpp
+@@ -17,6 +17,14 @@ namespace cerfcore {
+ 
+ REGISTER_SERVICE(EmulatedMemory);
+ 
++namespace {
++uint8_t* lumia800_memory = nullptr;
++}
++
++void EmulatedMemory::SetExternalLumia800Memory(uint8_t* mapping) {
++    lumia800_memory = mapping;
++}
++
+ void EmulatedMemory::OnReady() {
+     fences_ = &emu_.Get<GuestPageFences>();
+     auto& page = emu_.Get<PageTableBuilder>();
+@@ -112,6 +120,16 @@ EmulatedMemory::~EmulatedMemory() {
+ }
+ 
+ uint8_t* EmulatedMemory::EnsureBacked(Region* r) {
++    constexpr uint32_t bank_bytes = 0x10000000u;
++    constexpr uint32_t imem_bytes = 0x40000u;
++    if (lumia800_memory) {
++        const uint64_t end = uint64_t(r->base) + r->size;
++        if (end <= bank_bytes) return lumia800_memory + r->base;
++        if (r->base >= 0x40000000u && end <= 0x40000000u + bank_bytes)
++            return lumia800_memory + bank_bytes + (r->base - 0x40000000u);
++        if (r->base >= 0x80000000u && end <= 0x80000000u + imem_bytes)
++            return lumia800_memory + 2u * bank_bytes + (r->base - 0x80000000u);
++    }
+     if (uint8_t* ptr = r->host_ptr.load(std::memory_order_acquire)) {
+         return ptr;
+     }
+diff --git a/src/execution/guest_cycle_clock.cpp b/src/execution/guest_cycle_clock.cpp
+index 2eb40ab..5fe7945 100644
+--- a/src/execution/guest_cycle_clock.cpp
++++ b/src/execution/guest_cycle_clock.cpp
+@@ -96,7 +96,7 @@ void GuestCycleClock::SetClockRate(Rate rate) {
+     guest_ns_cycle_ = now;
+     SetUnits(r);
+     LogRate();
+-    Arm(throttle_, now + NsToCycles(slice_left_ns));
++    if (!external_) Arm(throttle_, now + NsToCycles(slice_left_ns));
+     rate_listeners_.Call();
+ }
+ 
+@@ -196,6 +196,43 @@ CERF_FORCEINLINE void GuestCycleClock::DispatchDue() {
+     Publish(now);
+ }
+ 
++void GuestCycleClock::BeginExternalClock() {
++    external_ = true;
++    Disarm(throttle_);
++}
++
++void GuestCycleClock::SetExternalIdle(bool idle) {
++    if (!idle) {
++        ExitIdle();
++    } else if (!in_idle_) {
++        in_idle_ = true;
++        idle_listeners_.Call();
++    }
++}
++
++uint64_t GuestCycleClock::ExternalDeadline() const {
++    const uint64_t next = NextArmed();
++    if (next == kNever) return UINT64_MAX;
++    const uint64_t delta = next >= guest_ns_cycle_ ? next - guest_ns_cycle_ : 0;
++    const int64_t elapsed = CyclesToNs(delta);
++    return static_cast<uint64_t>(guest_ns_ + elapsed + (NsToCycles(elapsed) < delta));
++}
++
++void GuestCycleClock::AdvanceExternalClock(int64_t target_ns) {
++    while (target_ns >= guest_ns_) {
++        const uint64_t now = Cycles();
++        const uint64_t target = guest_ns_cycle_ + NsToCycles(target_ns - guest_ns_);
++        if (target < now) return;
++        const uint64_t next = NextArmed();
++        if (next > target) {
++            SetCycles(target);
++            return;
++        }
++        SetCycles(std::max(now, next));
++        RunDue(Cycles());
++    }
++}
++
+ void GuestCycleClock::OnDispatch() {
+     DispatchDue();
+ }
+diff --git a/src/execution/guest_cycle_clock.h b/src/execution/guest_cycle_clock.h
+index 54c5641..340136b 100644
+--- a/src/execution/guest_cycle_clock.h
++++ b/src/execution/guest_cycle_clock.h
+@@ -75,6 +75,11 @@ public:
+     uint64_t CycleAfterNs(int64_t ns) { return Cycles() + NsToCycles(ns); }
+     uint64_t CycleAtNs(int64_t due_ns) { return CycleAfterNs(std::max<int64_t>(due_ns - NowNs(), 0)); }
+ 
++    void BeginExternalClock();
++    void SetExternalIdle(bool idle);
++    void AdvanceExternalClock(int64_t target_ns);
++    uint64_t ExternalDeadline() const;
++
+     void OnDispatch();
+     void IdleStep(void* wake_event) final;
+     void WaitStep(void* wake_event) final;
+@@ -116,6 +121,7 @@ private:
+     CallbackList<>                      idle_listeners_;
+     CallbackList<>                      idle_exit_listeners_;
+     bool          in_idle_     = false;
++    bool          external_    = false;
+     Event*        throttle_    = nullptr;
+     VirtualClock* wall_        = nullptr;
+     host_platform::HostWaitTimer timer_;
+diff --git a/src/execution/jit_runner.cpp b/src/execution/jit_runner.cpp
+index 11a589c..03b0b3c 100644
+--- a/src/execution/jit_runner.cpp
++++ b/src/execution/jit_runner.cpp
+@@ -30,9 +30,15 @@ JitRunner::~JitRunner() {
+     }
+ }
+ 
++void JitRunner::PreparePeripherals() {
++    if (peripherals_ready_) return;
++    peripherals_ready_ = true;
++    pre_start_hooks_.Call();
++}
++
+ void JitRunner::Start() {
+     if (started_) return;
+-    pre_start_hooks_.Call();
++    PreparePeripherals();
+     start_cycles_ = emu_.Get<GuestCycleClock>().Cycles();
+     started_     = true;
+     Fatal& fatal = emu_.Get<Fatal>();
+diff --git a/src/socs/adreno_a2xx_draw.cpp b/src/socs/adreno_a2xx_draw.cpp
+index 5f632ca..29b0652 100644
+--- a/src/socs/adreno_a2xx_draw.cpp
++++ b/src/socs/adreno_a2xx_draw.cpp
+@@ -9,6 +9,7 @@
+ #include "adreno_a2xx_socs.h"
+ #include <cerfcore/core/cerf_emulator.h>
+ #include <cerfcore/core/fatal.h>
++#include <cerfcore/core/log.h>
+ #include <cerfcore/state/state_stream.h>
+ #include <algorithm>
+ #include <bit>
+@@ -34,6 +35,11 @@ constexpr uint32_t kBinZBeyondFar       = 3u;
+ constexpr unsigned kVertexKillExport    = 63u;
+ constexpr uint32_t kVertexKillBits      = 0x7FFFFFFFu;
+ 
++constexpr bool BinDepthNeedsClipping(uint8_t bin_position) {
++    const uint32_t z = uint32_t(bin_position) >> kBinZShift;
++    return z == kBinZBeforeNear || z == kBinZBeyondFar;
++}
++
+ bool VertexKillFlag(const AdrenoA2xxShaderState& vertex) {
+     return (std::bit_cast<uint32_t>(vertex.exports[kVertexKillExport][2]) & kVertexKillBits) != 0u;
+ }
+@@ -271,18 +277,27 @@ void AdrenoA2xxDraw::Draw(const AdrenoA2xxPacket& packet,
+         for (unsigned shift : {0u, 3u})
+             if (((low->second >> shift) & 7u) > ((high->second >> shift) & 7u))
+                 Reject("reversed bin bounds", low->second);
+-        for (uint32_t i = 0; i < count; ++i) {
+-            const uint32_t z = uint32_t(bin_bytes[i]) >> kBinZShift;
+-            if (z == kBinZBeforeNear || z == kBinZBeyondFar) Reject("unsupported bin Z code", bin_bytes[i]);
+-        }
+         for (uint32_t i = 2; i < count; i += primitive == 4u ? 3u : 1u) {
++            const uint8_t a = bin_bytes[i - 2u], b = bin_bytes[i - 1u], c = bin_bytes[i];
++            const bool needs_clipping = BinDepthNeedsClipping(a) || BinDepthNeedsClipping(b) ||
++                                        BinDepthNeedsClipping(c);
+             bool overlap = true;
+-            for (unsigned shift : {0u, 3u}) {
+-                const unsigned a = (bin_bytes[i-2] >> shift) & 7u;
+-                const unsigned b = (bin_bytes[i-1] >> shift) & 7u;
+-                const unsigned c = (bin_bytes[i] >> shift) & 7u;
+-                overlap &= std::max({a,b,c}) >= ((low->second >> shift) & 7u) &&
+-                           std::min({a,b,c}) <= ((high->second >> shift) & 7u);
++            if (needs_clipping) {
++                // Clipping can move the triangle into this bin. Use the rasterizer's
++                // geometric clipping and tile scissor to decide its coverage.
++                if (!logged_bin_depth_clipping_) {
++                    LOG(SocGpu, "Adreno bin replay uses geometric clipping for codes %02X/%02X/%02X\n",
++                        unsigned(a), unsigned(b), unsigned(c));
++                    logged_bin_depth_clipping_ = true;
++                }
++            } else {
++                for (unsigned shift : {0u, 3u}) {
++                    const unsigned x = (a >> shift) & 7u;
++                    const unsigned y = (b >> shift) & 7u;
++                    const unsigned z = (c >> shift) & 7u;
++                    overlap &= std::max({x, y, z}) >= ((low->second >> shift) & 7u) &&
++                               std::min({x, y, z}) <= ((high->second >> shift) & 7u);
++                }
+             }
+             visible[i] = overlap;
+             if (overlap) needed[i-2] = needed[i-1] = needed[i] = 1;
+diff --git a/src/socs/adreno_a2xx_draw.h b/src/socs/adreno_a2xx_draw.h
+index 2e59f0c..5229a29 100644
+--- a/src/socs/adreno_a2xx_draw.h
++++ b/src/socs/adreno_a2xx_draw.h
+@@ -38,6 +38,7 @@ private:
+     std::array<uint32_t, 3> start_size_{};
+     uint32_t bases_ = 0;
+     uint32_t bin_base_ = 0;
++    bool logged_bin_depth_clipping_ = false;
+ };
+ 
+ }
+diff --git a/src/socs/msm8255/msm8255_adsp.cpp b/src/socs/msm8255/msm8255_adsp.cpp
+index c3e59e9..1fb2966 100644
+--- a/src/socs/msm8255/msm8255_adsp.cpp
++++ b/src/socs/msm8255/msm8255_adsp.cpp
+@@ -99,6 +99,8 @@ uint32_t Msm8255Adsp::QueueSlot(uint32_t queue) const {
+ 
+ void Msm8255Adsp::RegisterTask(Msm8255AdspTask* task) { tasks_[TaskIndex(task->Module())] = task; }
+ 
++bool Msm8255Adsp::HasTask(uint32_t module) const { return tasks_[TaskIndex(module)] != nullptr; }
++
+ void Msm8255Adsp::SetModuleEnabled(uint32_t module, bool enabled) { enabled_[TaskIndex(module)] = enabled; }
+ 
+ uint16_t Msm8255Adsp::ReadHalf(uint32_t addr) {
+diff --git a/src/socs/msm8255/msm8255_adsp.h b/src/socs/msm8255/msm8255_adsp.h
+index 5542aee..5fe1c34 100644
+--- a/src/socs/msm8255/msm8255_adsp.h
++++ b/src/socs/msm8255/msm8255_adsp.h
+@@ -33,6 +33,7 @@ public:
+     void PostRestore() override;
+ 
+     void RegisterTask(Msm8255AdspTask* task);
++    bool HasTask(uint32_t module) const;
+     void SetModuleEnabled(uint32_t module, bool enabled);
+     void PostMessage(uint32_t module, uint32_t msg_id, uint32_t width,
+                      const std::vector<uint32_t>& payload);
+diff --git a/src/socs/msm8255/msm8255_dal_remote_adsp.cpp b/src/socs/msm8255/msm8255_dal_remote_adsp.cpp
+index 105d014..3813cc1 100644
+--- a/src/socs/msm8255/msm8255_dal_remote_adsp.cpp
++++ b/src/socs/msm8255/msm8255_dal_remote_adsp.cpp
+@@ -8,6 +8,7 @@
+ #include <cerfcore/core/byte_order.h>
+ #include <cerfcore/core/cerf_emulator.h>
+ #include <cerfcore/core/fatal.h>
++#include <cerfcore/core/log.h>
+ #include <cerfcore/cpu/emulated_memory.h>
+ #include <cerfcore/socs/guest_cpu_reset.h>
+ #include <cerfcore/state/state_stream.h>
+@@ -23,6 +24,7 @@ namespace {
+ 
+ constexpr uint32_t kAdspDeviceId = 0x0200009Au;
+ constexpr uint32_t kAdspVersion  = 0x00010000u;
++constexpr uint32_t kDalError     = UINT32_MAX;
+ 
+ constexpr uint32_t kMethodAdspCommand = 9u;
+ constexpr uint32_t kCommandBytes      = 16u;
+@@ -148,10 +150,17 @@ public:
+         case kCmdDisable:
+             emu_.Get<Msm8255Adsp>().SetModuleEnabled(module, false);
+             return kMsm8255DalSuccess;
+-        case kCmdEnable:
+-            emu_.Get<Msm8255Adsp>().SetModuleEnabled(module, true);
++        case kCmdEnable: {
++            auto& adsp = emu_.Get<Msm8255Adsp>();
++            // Search probes for a microphone even when voice search is unavailable.
++            if (module == kMsm8255AdspModuleAudPreProc && !adsp.HasTask(module)) {
++                Log::Print(Log::Cat::SocModem, "msm8255 adsp: audio capture is unavailable\n");
++                return kDalError;
++            }
++            adsp.SetModuleEnabled(module, true);
+             PushModuleEvent(kEvtModReady, proc, module, events);
+             return kMsm8255DalSuccess;
++        }
+         case kCmdSuspend:
+             PushModuleEvent(kEvtSuspendDone, proc, module, events);
+             return kMsm8255DalSuccess;
+diff --git a/src/socs/msm8255/msm8255_mmgsdi_remote_server.cpp b/src/socs/msm8255/msm8255_mmgsdi_remote_server.cpp
+index 2fcd6e7..dd89270 100644
+--- a/src/socs/msm8255/msm8255_mmgsdi_remote_server.cpp
++++ b/src/socs/msm8255/msm8255_mmgsdi_remote_server.cpp
+@@ -1,4 +1,5 @@
+ #include "msm8255_modem_callbacks.h"
++#include "msm8255_modem_peer.h"
+ #include "msm8255_oncrpc_codec.h"
+ #include "msm8255_rpc_client_table.h"
+ #include "msm8255_rpc_server.h"
+@@ -117,16 +118,18 @@ uint32_t Msm8255MmgsdiRemoteServer::AnswerCall(const uint8_t* payload, uint32_t
+                 "msm8255 mmgsdi remote server: event registration of client %u with no event "
+                 "callback is not modeled", id);
+         }
+-        LOG(SocModem, "msm8255 mmgsdi remote server: client %u events, card error %u on slot %u\n",
+-            id, kCardErrorStateTwo, kGuestSlot);
+         if (w[3] != kRpcNoCallback) {
+             QueueResponse(w[3], kCnfClientEvtReg, id, w[4], self_pid, source);
+         }
+-        emu_.Get<Msm8255ModemCallbacks>().Queue(Msm8255ModemCallback{
+-            kMmgsdiCbProg, kMmgsdiCbVers, kMmgsdiCbClientCid, kCbProcEvent, self_pid, source,
+-            {w[2], kXdrTrue, kEvtCardError, 0u, id, 0u, 0u, kEvtCardError, kGuestSlot,
+-             kCardErrorStateTwo},
+-            {}, 0u, 0});
++        if (emu_.Get<Msm8255ModemPeer>().SendsInitialSimError()) {
++            LOG(SocModem, "msm8255 mmgsdi remote server: client %u events, card error %u on slot %u\n",
++                id, kCardErrorStateTwo, kGuestSlot);
++            emu_.Get<Msm8255ModemCallbacks>().Queue(Msm8255ModemCallback{
++                kMmgsdiCbProg, kMmgsdiCbVers, kMmgsdiCbClientCid, kCbProcEvent, self_pid, source,
++                {w[2], kXdrTrue, kEvtCardError, 0u, id, 0u, 0u, kEvtCardError, kGuestSlot,
++                 kCardErrorStateTwo},
++                {}, 0u, 0});
++        }
+         break;
+     }
+     case kProcClientIdDereg: {
+diff --git a/src/socs/msm8255/msm8255_modem_peer.cpp b/src/socs/msm8255/msm8255_modem_peer.cpp
+index e25cc48..b7aa779 100644
+--- a/src/socs/msm8255/msm8255_modem_peer.cpp
++++ b/src/socs/msm8255/msm8255_modem_peer.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include <cstdint>
+ #include <cstring>
++#include <utility>
+ 
+ namespace cerfcore {
+ 
+@@ -32,6 +33,7 @@ constexpr uint32_t kMdmStatusOff  = 0x14u;
+ /* Linux arch/arm/mach-msm proc_comm.h: PCOM_READY. */
+ constexpr uint32_t kPcomReady = 1u;
+ 
++constexpr uint32_t kPcomResetChip = 3u;
+ constexpr uint32_t kPcomPowerDown = 10u;
+ 
+ /* Linux arch/arm/mach-msm smd_private.h: SMEM_SMSM_SHARED_STATE evaluated over
+@@ -476,6 +478,10 @@ void Msm8255ModemPeer::RunProcComm() {
+     auto& smem = emu_.Get<Msm8255Smem>();
+     auto& mem  = emu_.Get<EmulatedMemory>();
+     const uint32_t cmd = mem.ReadWord(smem.SmemPa() + kAppCommandOff);
++    if (cmd == kPcomResetChip) {
++        chip_reset_requested_ = true;
++        return;
++    }
+     if (cmd == kPcomPowerDown) {
+         emu_.Get<Msm8255SystemPower>().PowerDown();
+         return;
+@@ -484,6 +490,10 @@ void Msm8255ModemPeer::RunProcComm() {
+         "msm8255 modem peer: proc_comm command %u is not modeled", cmd);
+ }
+ 
++bool Msm8255ModemPeer::TakeChipResetRequest() {
++    return std::exchange(chip_reset_requested_, false);
++}
++
+ REGISTER_SERVICE(Msm8255ModemPeer);
+ 
+ }
+diff --git a/src/socs/msm8255/msm8255_modem_peer.h b/src/socs/msm8255/msm8255_modem_peer.h
+index eb5a331..4b4fb72 100644
+--- a/src/socs/msm8255/msm8255_modem_peer.h
++++ b/src/socs/msm8255/msm8255_modem_peer.h
+@@ -18,6 +18,9 @@ public:
+ 
+     void RingDoorbell(uint32_t mask);
+     void RaiseM2a6();
++    bool TakeChipResetRequest();
++    void PreserveEmptySimSlot() { send_initial_sim_error_ = false; }
++    bool SendsInitialSimError() const { return send_initial_sim_error_; }
+     void PushRouterMessage(
+         uint32_t prog, uint32_t proc,
+         const std::function<uint32_t(uint32_t out_pa, uint32_t out_cap)>& produce);
+@@ -41,6 +44,8 @@ private:
+     void RunProcComm();
+ 
+     IrqController* irq_ = nullptr;
++    bool chip_reset_requested_ = false;
++    bool send_initial_sim_error_ = true;
+ };
+ 
+ }
+diff --git a/src/socs/msm8255/msm8255_saw.h b/src/socs/msm8255/msm8255_saw.h
+index d4b1115..dcd0130 100644
+--- a/src/socs/msm8255/msm8255_saw.h
++++ b/src/socs/msm8255/msm8255_saw.h
+@@ -30,6 +30,7 @@ public:
+     void RestoreState(StateReader& r) override;
+     void PostRestore() override;
+ 
++    bool PowerUpRequested() const { return power_up_requested_; }
+     bool TakeCoreCollapse();
+     void CollapseCore();
+     void RequestPowerUp(bool requested);
+diff --git a/src/socs/msm8255/msm8255_vic.cpp b/src/socs/msm8255/msm8255_vic.cpp
+index d6a3c8e..508ad57 100644
+--- a/src/socs/msm8255/msm8255_vic.cpp
++++ b/src/socs/msm8255/msm8255_vic.cpp
+@@ -128,6 +128,11 @@ bool Msm8255Vic::HasPendingFiq() const {
+     return false;
+ }
+ 
++uint32_t Msm8255Vic::ExternalInterruptFlags() const {
++    std::lock_guard<std::mutex> lk(state_mutex_);
++    return (HasPendingIrq() ? 1u : 0u) | (HasPendingFiq() ? 2u : 0u);
++}
++
+ void Msm8255Vic::Republish() {
+     if (HasPendingFiq()) jit_->SetFiqPending();
+     else                 jit_->ClearFiqPending();
+diff --git a/src/socs/msm8255/msm8255_vic.h b/src/socs/msm8255/msm8255_vic.h
+index 84ddc78..2df7b81 100644
+--- a/src/socs/msm8255/msm8255_vic.h
++++ b/src/socs/msm8255/msm8255_vic.h
+@@ -45,6 +45,7 @@ public:
+     void PulseIrq    (int source_bit)            override;
+     uint32_t ReadPendingVector()                 override;
+ 
++    uint32_t ExternalInterruptFlags() const;
+     void MonitorWakeSources(const SourceSet& sources);
+ 
+     uint32_t ReadReg (uint32_t off);

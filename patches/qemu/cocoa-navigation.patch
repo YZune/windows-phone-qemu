@@ -1,0 +1,387 @@
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -100,6 +100,8 @@
+ static int left_command_key_enabled = 1;
+ static bool swap_opt_cmd;
+ static const char *pending_display_id;
++static bool phone_navigation;
++#define PHONE_NAV_HEIGHT 88
+ 
+ static CGInterpolationQuality zoom_interpolation = kCGInterpolationNone;
+ static NSTextField *pauseLabel;
+@@ -189,6 +191,7 @@
+      */
+     BOOL isMouseGrabbed;
+     BOOL isAbsoluteEnabled;
++    NSUInteger phoneAction;
+     CFMachPortRef eventsTap;
+     CGColorSpaceRef colorspace;
+     CALayer *cursorLayer;
+@@ -208,6 +211,7 @@
+ - (BOOL) isMouseGrabbed;
+ - (QEMUScreen) gscreen;
+ - (void) raiseAllKeys;
++- (void)pressPhoneKey:(unsigned int)key;
+ @end
+ 
+ QemuCocoaView *cocoaView;
+@@ -223,6 +227,56 @@
+     COCOA_DEBUG("Global events tap: qemu did not handle the event, letting it through...\n");
+ 
+     return cgEvent;
++}
++
++/* The 9513 Start app has two panes. Both expose an in-page navigation
++ * arrow at a fixed position in the phone framebuffer. The left arrow
++ * returns to the tiles while keeping the existing StartHost session. */
++static bool phone_has_arrow(pixman_image_t *image, int x, int direction)
++{
++    static const struct { int dx, dy; bool white; } samples[] = {
++        {0, -19, true}, {0, 19, true}, {-19, 0, true}, {19, 0, true},
++        {-7, 0, true}, {7, 0, true}, {4, -4, true}, {4, 4, true},
++        {0, -13, false}, {0, 13, false}, {-6, -4, false}, {-6, 4, false},
++        {-17, -15, false}, {17, 15, false},
++    };
++    uint32_t *pixels = pixman_image_get_data(image);
++    int stride = pixman_image_get_stride(image) / sizeof(*pixels);
++    for (size_t i = 0; i < ARRAY_SIZE(samples); i++) {
++        uint32_t pixel = pixels[(114 + samples[i].dy) * stride + x + direction * samples[i].dx];
++        int r = extract32(pixel, 16, 8), g = extract32(pixel, 8, 8), b = extract32(pixel, 0, 8);
++        if (samples[i].white ? MIN(MIN(r, g), b) < 170 : MAX(MAX(r, g), b) > 80) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/* A partial horizontal pan can leave a pane a few dozen pixels off-center. */
++static int phone_arrow_x(pixman_image_t *image, bool start)
++{
++    int expected = start ? 458 : 69;
++    if (phone_has_arrow(image, expected, start ? 1 : -1)) {
++        return expected;
++    }
++    int first = start ? 370 : 20, last = start ? 460 : 130;
++    for (int x = first; x <= last; x++) {
++        if (phone_has_arrow(image, x, start ? 1 : -1)) {
++            return x;
++        }
++    }
++    return -1;
++}
++
++static pixman_image_t *phone_surface_locked(void)
++{
++    QemuConsole *phone = qemu_console_lookup_by_device_name("qcdx", 0, NULL);
++    if (!phone || phone != dcl.con) {
++        return NULL;
++    }
++    DisplaySurface *surface = qemu_console_surface(phone);
++    return surface && surface_width(surface) == 480 && surface_height(surface) == 800 &&
++           surface_bits_per_pixel(surface) == 32 ? surface->image : NULL;
+ }
+ 
+ @implementation QemuCocoaView
+@@ -455,8 +509,9 @@
+     NSSize scaled;
+     NSSize fixed;
+ 
++    CGFloat height = screen.height + (phone_navigation ? PHONE_NAV_HEIGHT : 0);
+     scaled.width = screen.width * max.height;
+-    scaled.height = screen.height * max.width;
++    scaled.height = height * max.width;
+ 
+     /*
+      * Here screen is our guest's output size, and max is the size of the
+@@ -477,7 +532,7 @@
+      * two scale factors multiplied by (screen.height * screen.width).
+      */
+     if (scaled.width < scaled.height) {
+-        fixed.width = scaled.width / screen.height;
++        fixed.width = scaled.width / height;
+         fixed.height = max.height;
+     } else {
+         fixed.width = max.width;
+@@ -498,19 +553,24 @@
+ 
+ - (void) resizeWindow
+ {
+-    [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
+-
+-    if (!([[self window] styleMask] & NSWindowStyleMaskResizable)) {
+-        CGFloat width = screen.width / [[self window] backingScaleFactor];
+-        CGFloat height = screen.height / [[self window] backingScaleFactor];
+-
+-        [[self window] setContentSize:NSMakeSize(width, height)];
+-        [[self window] center];
+-    } else if ([[self window] styleMask] & NSWindowStyleMaskFullScreen) {
+-        [[self window] setContentSize:[self fixAspectRatio:[self screenSafeAreaSize]]];
+-        [[self window] center];
++    NSWindow *window = [self window];
++    if (!window) {
++        return;
++    }
++    CGFloat height = screen.height + (phone_navigation ? PHONE_NAV_HEIGHT : 0);
++    [window setContentAspectRatio:NSMakeSize(screen.width, height)];
++    if (!(window.styleMask & NSWindowStyleMaskResizable)) {
++        CGFloat scale = window.backingScaleFactor;
++        [window setContentSize:NSMakeSize(screen.width / scale, height / scale)];
++        [window center];
++    } else if (window.styleMask & NSWindowStyleMaskFullScreen) {
++        [window setContentSize:[self fixAspectRatio:[self screenSafeAreaSize]]];
++        [window center];
+     } else {
+-        [[self window] setContentSize:[self fixAspectRatio:[self frame].size]];
++        [window setContentSize:[self fixAspectRatio:window.contentView.frame.size]];
++    }
++    if (phone_navigation) {
++        [window.contentView setNeedsLayout:YES];
+     }
+ }
+ 
+@@ -540,7 +600,7 @@
+         bool isFullscreen = ([[self window] styleMask] & NSWindowStyleMaskFullScreen) != 0;
+         CVDisplayLinkRef displayLink;
+ 
+-        frameSize = isFullscreen ? [self screenSafeAreaSize] : [self frame].size;
++        frameSize = isFullscreen && !phone_navigation ? [self screenSafeAreaSize] : [self frame].size;
+ 
+         if (!CVDisplayLinkCreateWithCGDisplay(display, &displayLink)) {
+             CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(displayLink);
+@@ -712,8 +772,69 @@
+     }
+ }
+ 
++- (void)pressPhoneKey:(unsigned int)key
++{
++    ++phoneAction;
++    NSUInteger request = phoneAction;
++    __block int targetX = -1;
++    with_bql(^{
++        pixman_image_t *image = phone_surface_locked();
++        if (image && key == KEY_F2 && phone_arrow_x(image, true) >= 0) {
++            return;
++        }
++        if (image && (key == KEY_ESC || key == KEY_F2) && !([NSEvent pressedMouseButtons] & 1) &&
++            (targetX = phone_arrow_x(image, false)) >= 0) {
++            qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, targetX, 0, 479);
++            qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, 115, 0, 799);
++            qemu_input_event_sync();
++            return;
++        }
++        qemu_input_event_send_key_linux(NULL, key, true);
++        qemu_input_event_send_key_delay(100);
++        qemu_input_event_send_key_linux(NULL, key, false);
++    });
++    if (targetX < 0) {
++        return;
++    }
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC),
++                   dispatch_get_main_queue(), ^{
++        if (request != self->phoneAction || !self.window.isKeyWindow) {
++            return;
++        }
++        __block bool pressed = false;
++        with_bql(^{
++            pixman_image_t *image = phone_surface_locked();
++            if (image && phone_has_arrow(image, targetX, -1)) {
++                qemu_input_queue_btn(dcl.con, INPUT_BUTTON_LEFT, true);
++                qemu_input_event_sync();
++                pressed = true;
++            }
++        });
++        if (pressed) {
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 130 * NSEC_PER_MSEC),
++                           dispatch_get_main_queue(), ^{
++                with_bql(^{
++                    qemu_input_queue_btn(dcl.con, INPUT_BUTTON_LEFT, false);
++                    qemu_input_event_sync();
++                });
++            });
++        }
++    });
++}
++
+ - (bool) handleEvent:(NSEvent *)event
+ {
++    if (phone_navigation && (event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp) &&
++        !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
++                                  NSEventModifierFlagShift | NSEventModifierFlagOption))) {
++        unsigned int key = cocoa_keycode_to_linux(event.keyCode);
++        if (key == KEY_ESC || key == KEY_F2 || key == KEY_F3) {
++            if (event.type == NSEventTypeKeyDown && !event.isARepeat) {
++                [self pressPhoneKey:key];
++            }
++            return true;
++        }
++    }
+     return bool_with_bql(^{
+         return [self handleEventLocked:event];
+     });
+@@ -952,6 +1073,13 @@
+ 
+ - (void) handleMouseEvent:(NSEvent *)event button:(InputButton)button down:(bool)down
+ {
++    if (phone_navigation && down) {
++        phoneAction++;
++        if (isAbsoluteEnabled && !isMouseGrabbed &&
++            NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.bounds)) {
++            [self grabMouse];
++        }
++    }
+     if (!isMouseGrabbed) {
+         return;
+     }
+@@ -971,12 +1099,11 @@
+ 
+     with_bql(^{
+         if (isAbsoluteEnabled) {
+-            CGFloat d = (CGFloat)screen.height / [self frame].size.height;
+-            NSPoint p = [event locationInWindow];
++            NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
+ 
+             /* Note that the origin for Cocoa mouse coords is bottom left, not top left. */
+-            qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, p.x * d, 0, screen.width);
+-            qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, screen.height - p.y * d, 0, screen.height);
++            qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, p.x, 0, screen.width);
++            qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, screen.height - p.y, 0, screen.height);
+         } else {
+             qemu_input_queue_rel(dcl.con, INPUT_AXIS_X, [event deltaX]);
+             qemu_input_queue_rel(dcl.con, INPUT_AXIS_Y, [event deltaY]);
+@@ -1132,6 +1259,112 @@
+     QemuCocoaAppController
+  ------------------------------------------------------
+ */
++/* The phone has a touch display plus three physical keys below the glass. */
++static NSImage *phone_key_image(unsigned int key)
++{
++    return [NSImage imageWithSize:NSMakeSize(24, 24) flipped:NO drawingHandler:^BOOL(NSRect rect) {
++        [[NSColor whiteColor] set];
++        NSBezierPath *p = [NSBezierPath bezierPath];
++        [p setLineWidth:2.2];
++        [p setLineCapStyle:NSLineCapStyleRound];
++        [p setLineJoinStyle:NSLineJoinStyleRound];
++        switch (key) {
++        case KEY_ESC:
++            [p moveToPoint:NSMakePoint(10, 5)];
++            [p lineToPoint:NSMakePoint(3, 12)];
++            [p lineToPoint:NSMakePoint(10, 19)];
++            [p moveToPoint:NSMakePoint(4, 12)];
++            [p lineToPoint:NSMakePoint(21, 12)];
++            [p stroke];
++            break;
++        case KEY_F2: {
++            const NSPoint panes[4][4] = {
++                {{2, 13}, {10, 13}, {10, 20}, {2, 19}},
++                {{12, 13}, {22, 13}, {22, 22}, {12, 20}},
++                {{2, 11}, {10, 11}, {10, 4}, {2, 5}},
++                {{12, 11}, {22, 11}, {22, 2}, {12, 4}},
++            };
++            for (size_t i = 0; i < ARRAY_SIZE(panes); i++) {
++                [p moveToPoint:panes[i][0]];
++                for (int j = 1; j < 4; j++) {
++                    [p lineToPoint:panes[i][j]];
++                }
++                [p closePath];
++            }
++            [p fill];
++            break;
++        }
++        case KEY_F3:
++            [p appendBezierPathWithOvalInRect:NSMakeRect(3, 8, 13, 13)];
++            [p moveToPoint:NSMakePoint(14.3, 9.7)];
++            [p lineToPoint:NSMakePoint(21, 3)];
++            [p stroke];
++            break;
++        }
++        return YES;
++    }];
++}
++
++@interface WP8NavigationView : NSView
++{
++    NSButton *buttons[3];
++}
++@end
++
++@implementation WP8NavigationView
++- (instancetype)initWithDisplay:(QemuCocoaView *)display
++{
++    self = [super initWithFrame:[display frame]];
++    if (self) {
++        const unsigned int keys[] = { KEY_ESC, KEY_F2, KEY_F3 };
++        NSArray *names = @[@"返回", @"开始", @"搜索"];
++        NSArray *tips = @[@"返回 (Esc)", @"开始 (F2)", @"搜索 (F3)"];
++        [self setWantsLayer:YES];
++        self.layer.backgroundColor = NSColor.blackColor.CGColor;
++        [self addSubview:display];
++        for (size_t i = 0; i < ARRAY_SIZE(keys); i++) {
++            NSButton *button = [NSButton buttonWithImage:phone_key_image(keys[i])
++                                                target:self action:@selector(pressKey:)];
++            [button setBordered:NO];
++            [button setImagePosition:NSImageOnly];
++            [button setFocusRingType:NSFocusRingTypeNone];
++            [button setAccessibilityLabel:names[i]];
++            [button setToolTip:tips[i]];
++            [button setTag:keys[i]];
++            [self addSubview:button];
++            buttons[i] = button;
++        }
++    }
++    return self;
++}
++
++- (void)pressKey:(NSButton *)sender
++{
++    unsigned int key = (unsigned int)[sender tag];
++    [cocoaView pressPhoneKey:key];
++    [[self window] makeFirstResponder:cocoaView];
++}
++
++- (void)layout
++{
++    [super layout];
++    QEMUScreen screen = [cocoaView gscreen];
++    NSSize size = self.bounds.size;
++    CGFloat scale = MIN(size.width / screen.width,
++                        size.height / (screen.height + PHONE_NAV_HEIGHT));
++    CGFloat width = screen.width * scale;
++    CGFloat height = screen.height * scale;
++    CGFloat bar = PHONE_NAV_HEIGHT * scale;
++    CGFloat left = (size.width - width) / 2;
++    CGFloat bottom = (size.height - height - bar) / 2;
++    [cocoaView setFrame:NSMakeRect(left, bottom + bar, width, height)];
++    [cocoaView updateBounds];
++    for (size_t i = 0; i < ARRAY_SIZE(buttons); i++) {
++        [buttons[i] setFrame:NSMakeRect(left + i * width / 3, bottom, width / 3, bar)];
++    }
++}
++@end
++
+ @interface QemuCocoaAppController : NSObject
+                                        <NSWindowDelegate, NSApplicationDelegate>
+ {
+@@ -1182,7 +1415,14 @@
+         [window setAcceptsMouseMovedEvents:YES];
+         [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
+         [window setTitle:qemu_name ? [NSString stringWithFormat:@"QEMU %s", qemu_name] : @"QEMU"];
+-        [window setContentView:cocoaView];
++        if (phone_navigation) {
++            WP8NavigationView *phone = [[WP8NavigationView alloc] initWithDisplay:cocoaView];
++            [window setContentView:phone];
++            [phone release];
++        } else {
++            [window setContentView:cocoaView];
++        }
++        [window makeFirstResponder:cocoaView];
+         [window makeKeyAndOrderFront:self];
+         [window center];
+         [window setDelegate: self];
+@@ -1980,6 +2220,7 @@
+ 
+     COCOA_DEBUG("qemu_cocoa: cocoa_display_init\n");
+     pending_display_id = g_getenv("WP8_COCOA_DISPLAY");
++    phone_navigation = g_strcmp0(g_getenv("WP8_COCOA_NAVIGATION"), "1") == 0;
+ 
+     // Pull this console process up to being a fully-fledged graphical
+     // app with a menubar and Dock icon

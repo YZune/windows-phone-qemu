@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Start a Windows Phone 8 guest in an isolated disk overlay on macOS."""
+
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import mkdtemp
+
+ROOT = Path(__file__).resolve().parents[2]
+RUNTIME = ROOT / "runtime"
+FIRMWARE = ROOT / "guest/firmware"
+IMAGES = ROOT / "guest/images"
+
+
+def launch(args):
+    retail = args.profile == "820"
+    qemu = RUNTIME / "qemu-system-arm-wp"
+    if not qemu.is_file():
+        qemu = RUNTIME / ("qemu-system-arm-lumia820" if retail else "qemu-system-arm-navigation")
+    qemu_img = RUNTIME / "qemu-img"
+    for tool in (qemu, qemu_img):
+        if not os.access(tool, os.X_OK) or not tool.is_file():
+            raise ValueError(f"缺少可执行文件 {tool}。请先按 docs/build.md 构建 QEMU。")
+
+    if retail:
+        disk = IMAGES / "lumia820-stock.raw"
+        image_format = "raw"
+        overlay = RUNTIME / "lumia820-configured.qcow2"
+        ssdt = FIRMWARE / "rm825-9903-qcdx-input.aml"
+        title = "Lumia 820 — WP8 Retail 9903"
+        clock = "2012-11-08T12:00:00"
+    else:
+        disk = IMAGES / "8070-M.vhd"
+        image_format = "vpc"
+        overlay = RUNTIME / "wp8-9513-navigation-keys.qcow2"
+        ssdt = FIRMWARE / "qcdx-8070.aml"
+        title = "Windows Phone 8 — build 9513"
+        clock = "2011-09-07T12:00:00"
+    configured = not args.fresh and overlay.is_file()
+    if configured:
+        disk, image_format = overlay, "qcow2"
+    bios = FIRMWARE / "QEMU_EFI-qcdx.fd"
+    nvram = FIRMWARE / "nvram.fd"
+    if retail and os.environ.get("WP8_RETAIL_NVRAM"):
+        nvram = Path(os.environ["WP8_RETAIL_NVRAM"]).resolve()
+    files = [disk, bios, nvram, ssdt, RUNTIME / "pc-bios/vgabios-stdvga.bin"]
+    if args.metal:
+        files.append(RUNTIME / "pc-bios/qcom-adreno-a2xx.metallib")
+        title += " (Metal)"
+    for path in files:
+        if not path.is_file():
+            raise ValueError(f"缺少启动文件 {path}。请参阅 docs/guests.md。")
+
+    runs = ROOT / "runs"
+    runs.mkdir(exist_ok=True)
+    run = Path(mkdtemp(prefix=f"{args.profile}-", dir=runs))
+    # Keep the retail run/guest layout used by existing QMP clients.
+    if retail:
+        run = run / "guest"
+        run.mkdir()
+    disk_copy = run / ("disk.qcow2" if retail else "sd.qcow2")
+    print(run, flush=True)
+    subprocess.run([qemu_img, "create", "-q", "-f", "qcow2", "-F", image_format,
+                    "-b", disk, disk_copy], check=True)
+    shutil.copyfile(nvram, run / "nvram.fd")
+    dma = os.environ.get("WP8_RETAIL_SD_DMA", "off") if retail else "off"
+    machine = ("virt,winrt=on,highmem=off,gic-version=2,spcr=off,winrt-sp804=off,"
+               f"winrt-qcom-timer=on,winrt-qfprom-probe=on,winrt-sdhci-dma={dma},"
+               f"winrt-qcdx-probe=on,winrt-qcdx-ssdt={ssdt}")
+    command = [str(qemu), "-L", str(RUNTIME / "pc-bios"), "-name", title]
+    if retail:
+        machine += ",winrt-qcom-cypress-touch=on"
+        command += ["-global", "qcom-mdp4-probe.gpu-chip-id=0x02020500"]
+        for prop in ("hid-over-i2c=on", "x-offset=0", "y-offset=0", "invert-y=off"):
+            command += ["-global", f"qcom-msm8660-input.{prop}"]
+        if configured:
+            command += ["-icount", "shift=2"]
+        command += ["-no-reboot", "-no-shutdown"]
+    else:
+        command += ["-global", "qcom-mdp4-probe.upload-endian-workaround=on",
+                    "-device", "usb-kbd,id=kbd,port=1,msos-desc=off,windows-phone=on",
+                    "-device", "usb-tablet,id=pointer,port=2,msos-desc=off",
+                    "-netdev", "user,id=lan,ipv6=off,restrict=on",
+                    "-device", "usb-ax88772,id=axnet,netdev=lan,port=3,mac=52:54:00:88:77:70",
+                    "-action", "reboot=shutdown,shutdown=poweroff"]
+    if args.metal:
+        command += ["-global", "qcom-mdp4-probe.metal=on"]
+    cores = os.environ.get("WP8_RETAIL_CORES", "1") if retail else "1"
+    command += ["-M", machine, "-cpu", "cortex-a15", "-accel", "tcg,thread=single",
+                "-smp", cores, "-m", "1G", "-bios", str(bios),
+                "-drive", f"if=pflash,unit=1,format=raw,file={run}/nvram.fd",
+                "-rtc", f"base={clock},clock=vm", "-drive", f"if=sd,file={disk_copy},format=qcow2",
+                "-device", "VGA,xres=480,yres=800,width-mm=60,height-mm=100",
+                "-global", "qcom-mdp4-probe.boot-lcdc=on", "-object", "rng-builtin,id=host-rng",
+                "-device", "virtio-rng-device,rng=host-rng", "-nic", "none",
+                "-serial", f"file:{run}/serial.log", "-monitor", "none",
+                "-display", "none" if args.headless else "cocoa,show-cursor=on",
+                "-qmp", f"unix:{run}/qmp.sock,server=on,wait=off", "-pidfile", f"{run}/qemu.pid"]
+    env = os.environ.copy()
+    for name in ("WP8_COCOA_DISPLAY", "WP8_COCOA_NAVIGATION"):
+        env.pop(name, None)
+    if not args.headless:
+        env["WP8_COCOA_DISPLAY"] = "qcdx"
+        if retail or configured:
+            env["WP8_COCOA_NAVIGATION"] = "retail" if retail else "1"
+            print("窗口底部从左到右为返回（Esc）、开始（F2）、搜索（F3）。", flush=True)
+    with (run / "qemu.log").open("w") as log:
+        os.dup2(log.fileno(), 2)
+        os.execve(qemu, command, env)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("profile", choices=("9513", "820"))
+    parser.add_argument("--fresh", action="store_true", help="Use the original disk as the overlay base")
+    parser.add_argument("--headless", action="store_true", help="Run without the Cocoa window")
+    parser.add_argument("--metal", action="store_true", help="Use the experimental Metal renderer")
+    try:
+        launch(parser.parse_args())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"{error}\n")

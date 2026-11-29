@@ -1,0 +1,825 @@
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -1,6 +1,10 @@
+ hw_display_modules = {}
+ 
+ system_ss.add(when: 'CONFIG_QCOM_MDP4_PROBE', if_true: files('qcom-mdp4-probe.c', 'qcom-adreno-a2xx.c'))
++if host_os == 'darwin'
++  adreno_metal = dependency('appleframeworks', modules: ['Foundation', 'Metal'])
++  system_ss.add(when: 'CONFIG_QCOM_MDP4_PROBE', if_true: [files('qcom-adreno-metal.m'), adreno_metal])
++endif
+ 
+ system_ss.add(when: 'CONFIG_DDC', if_true: files('i2c-ddc.c'))
+ system_ss.add(when: 'CONFIG_EDID', if_true: files('edid-generate.c', 'edid-region.c'))
+diff --git a/include/hw/display/qcom-adreno-a2xx.h b/include/hw/display/qcom-adreno-a2xx.h
+--- a/include/hw/display/qcom-adreno-a2xx.h
++++ b/include/hw/display/qcom-adreno-a2xx.h
+@@ -4,6 +4,8 @@
+  */
+ #ifndef HW_DISPLAY_QCOM_ADRENO_A2XX_H
+ #define HW_DISPLAY_QCOM_ADRENO_A2XX_H
++
++typedef struct QcomA2xxMetal QcomA2xxMetal;
+ 
+ typedef struct QcomA2xxDrawContext {
+     const uint32_t *registers;
+@@ -15,6 +17,11 @@
+     bool upload_endian_workaround;
+     bool fast_resolve;
+     bool fast_fragments;
++#ifdef CONFIG_DARWIN
++    QcomA2xxMetal *metal;
++    bool metal_verify;
++    bool (*read_bytes)(void *opaque, uint32_t address, uint8_t *bytes, size_t length);
++#endif
+     void *opaque;
+     bool (*read_word)(void *opaque, uint32_t address, uint32_t *value);
+     /* Validate a primitive's destinations before committing its pixels. */
+diff --git a/hw/display/qcom-mdp4-probe.c b/hw/display/qcom-mdp4-probe.c
+--- a/hw/display/qcom-mdp4-probe.c
++++ b/hw/display/qcom-mdp4-probe.c
+@@ -30,6 +30,9 @@
+ #include "ui/console.h"
+ #include "ui/pixel_ops.h"
+ #include "trace.h"
++#ifdef CONFIG_DARWIN
++#include "qcom-adreno-metal.h"
++#endif
+ 
+ OBJECT_DECLARE_SIMPLE_TYPE(QcomMdp4ProbeState, QCOM_MDP4_PROBE)
+ 
+@@ -82,6 +85,10 @@
+     bool draw_cache_enabled;
+     bool fast_resolve;
+     bool fast_fragments;
++#ifdef CONFIG_DARWIN
++    bool metal_enabled, metal_verify;
++    QcomA2xxMetal *metal;
++#endif
+     bool damage_scanout;
+     QcomProbeDrawCache *draw_cache;
+     bool boot_lcdc;
+@@ -654,6 +661,40 @@
+     return valid;
+ }
+ 
++#ifdef CONFIG_DARWIN
++/* Snapshot only RAM pages translated by the guest GPU SMMU. Failed or partial
++ * mappings fall back to the interpreter with the original per-texel checks. */
++static bool qcom_probe_draw_read_bytes(void *opaque, uint32_t address,
++                                       uint8_t *bytes, size_t length)
++{
++    if ((uint64_t)address + length > (1ULL << 32)) {
++        return false;
++    }
++    while (length) {
++        hwaddr physical;
++        unsigned offset = address & (QCOM_DRAW_PAGE_SIZE - 1);
++        size_t chunk = MIN(length, QCOM_DRAW_PAGE_SIZE - offset);
++        if (!qcom_probe_gpu_address(opaque, address, &physical)) {
++            return false;
++        }
++        QcomProbeRamPage *page = qcom_probe_draw_page(opaque, physical, false);
++        if (!page) {
++            return false;
++        }
++        address_space_read_cached(&page->mapping, offset, bytes, chunk);
++        bytes += chunk;
++        address += chunk;
++        length -= chunk;
++    }
++    return true;
++}
++
++static char *qcom_probe_metal_stats(Object *obj, Error **errp)
++{
++    return qcom_a2xx_metal_stats(QCOM_MDP4_PROBE(obj)->metal);
++}
++#endif
++
+ static bool qcom_probe_draw_writable_range(void *opaque, uint32_t address,
+                                            size_t length)
+ {
+@@ -842,6 +883,11 @@
+             .upload_endian_workaround = s->upload_endian_workaround,
+             .fast_resolve = s->fast_resolve,
+             .fast_fragments = s->fast_fragments,
++#ifdef CONFIG_DARWIN
++            .metal = s->metal,
++            .metal_verify = s->metal_verify,
++            .read_bytes = qcom_probe_draw_read_bytes,
++#endif
+             .opaque = s,
+             .read_word = qcom_probe_draw_read,
+             .write_word = qcom_probe_draw_write,
+@@ -852,6 +898,9 @@
+         bool success;
+ 
+         s->draw_cache = s->draw_cache_enabled ? &cache : NULL;
++#ifdef CONFIG_DARWIN
++        qcom_a2xx_metal_begin_draw(s->metal);
++#endif
+         /* Auto-indexed RECTLIST, three vertices, no visibility query.
+          * Bit 14 enables the driver's pre-draw setup, bit 11 selects index
+          * width (irrelevant for auto indexing). Other modes stay pending. */
+@@ -1359,6 +1408,9 @@
+ {
+     QcomMdp4ProbeState *s = QCOM_MDP4_PROBE(obj);
+ 
++#ifdef CONFIG_DARWIN
++    qcom_a2xx_metal_free(s->metal);
++#endif
+     timer_free(s->command_timer);
+     timer_free(s->display_timer);
+     for (unsigned i = 0; i < QCOM_MDP4_PROBE_BANKS; i++) {
+@@ -1372,6 +1424,10 @@
+ };
+ 
+ static const Property qcom_mdp4_probe_properties[] = {
++#ifdef CONFIG_DARWIN
++    DEFINE_PROP_BOOL("metal", QcomMdp4ProbeState, metal_enabled, false),
++    DEFINE_PROP_BOOL("metal-verify", QcomMdp4ProbeState, metal_verify, false),
++#endif
+     DEFINE_PROP_BOOL("draw-cache", QcomMdp4ProbeState, draw_cache_enabled, true),
+     DEFINE_PROP_BOOL("fast-resolve", QcomMdp4ProbeState, fast_resolve, true),
+     DEFINE_PROP_BOOL("fast-fragments", QcomMdp4ProbeState,
+@@ -1402,13 +1458,22 @@
+         s->boot_height > MDP_MAX_DIMENSION)) {
+         error_setg(errp, "boot LCDC dimensions must be between 1 and %u",
+                    MDP_MAX_DIMENSION);
+-    }
++        return;
++    }
++#ifdef CONFIG_DARWIN
++    if (s->metal_enabled || s->metal_verify) {
++        s->metal = qcom_a2xx_metal_new(errp);
++    }
++#endif
+ }
+ 
+ static void qcom_mdp4_probe_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+ 
++#ifdef CONFIG_DARWIN
++    object_class_property_add_str(klass, "metal-stats", qcom_probe_metal_stats, NULL);
++#endif
+     dc->realize = qcom_mdp4_probe_realize;
+     device_class_set_legacy_reset(dc, qcom_mdp4_probe_reset);
+     device_class_set_props(dc, qcom_mdp4_probe_properties);
+diff --git a/hw/display/qcom-adreno-a2xx.c b/hw/display/qcom-adreno-a2xx.c
+--- a/hw/display/qcom-adreno-a2xx.c
++++ b/hw/display/qcom-adreno-a2xx.c
+@@ -21,6 +21,9 @@
+ #include "qemu/bitops.h"
+ #include "hw/display/qcom-adreno-a2xx.h"
+ #include "trace.h"
++#ifdef CONFIG_DARWIN
++#include "qcom-adreno-metal.h"
++#endif
+ 
+ /* Register numbers in this file are DWORD indices, not byte addresses. */
+ #define A2XX_ALU_CONSTANTS 0x4000
+@@ -888,6 +891,182 @@
+     return true;
+ }
+ 
++#ifdef CONFIG_DARWIN
++/* Lower the executed straight-line operations, ignoring stale instructions
++ * beyond EXEC_END. Any additional operation keeps the entire primitive on CPU.
++ * The two accepted programs sample r0.xy and either export the sample or
++ * multiply it by the interpolated r0.zzzw tint before exporting it. */
++static bool a2xx_metal_program(const QcomA2xxDrawContext *c, unsigned *slot, bool *tint)
++{
++    const uint32_t *prog = c->shader[1];
++    unsigned words = c->shader_words[1], stage = 0, sampled_reg = 0;
++    for (unsigned pair = 0; pair + 2 < words && pair < 384; pair += 3) {
++        uint64_t cf[2] = {
++            prog[pair] | ((uint64_t)(prog[pair + 1] & 0xffff) << 32),
++            (prog[pair + 1] >> 16) | ((uint64_t)prog[pair + 2] << 16),
++        };
++        for (unsigned half = 0; half < 2; half++) {
++            unsigned op = cf[half] >> 44;
++            unsigned count = (cf[half] >> 12) & 7;
++            unsigned addr = cf[half] & 511;
++            if (op == 12 && ((cf[half] >> 41) & 3) == 3) {
++                return false;
++            }
++            if (op == 0 || op == 12 || op == 15) {
++                continue;
++            }
++            if ((op != 1 && op != 2) || (addr + count) * 3 > words) {
++                return false;
++            }
++            for (unsigned i = 0; i < count; i++) {
++                const uint32_t *ins = prog + (addr + i) * 3;
++                if ((cf[half] >> (16 + 2 * i)) & 1) {
++                    if (stage != 0 || (ins[0] & ~(0x01f00000u | (1u << 12))) != 0x10000001 ||
++                        ins[1] != 0x1ffff688 || ins[2] != 2) {
++                        return false;
++                    }
++                    *slot = (ins[0] >> 20) & 31;
++                    sampled_reg = (ins[0] >> 12) & 1;
++                    stage = 1;
++                } else if (ins[0] == 0x14000000 && !ins[1] && ins[2] == 0xe2000000) {
++                    continue; /* No destination lanes. */
++                } else if (stage == 1 && ins[0] == 0x140f8000 &&
++                           ((!sampled_reg && !ins[1] && ins[2] == 0xe2000000) ||
++                            (sampled_reg && ins[1] == 0x00060000 && ins[2] == 0xe1000100))) {
++                    *tint = sampled_reg;
++                    stage = 2;
++                } else {
++                    return false;
++                }
++            }
++            if (op == 2) {
++                return stage == 2;
++            }
++        }
++    }
++    return false;
++}
++
++static bool a2xx_edge_inside(const A2xxCoverageEdge *e, double x, double y)
++{
++    double value = e->x * x + e->y * y + e->constant;
++    if (e->reverse) {
++        value = -value;
++    }
++    return value > 0 || (value == 0 && e->inclusive);
++}
++
++/* Apple GPUs have no FP64 shader arithmetic. Intersect each row with the CPU
++ * interpreter's three exact half-plane tests so both paths own the same pixels
++ * at a shared edge. The fragment work inside the span runs in parallel. */
++static uint32_t a2xx_metal_span(const A2xxCoverageEdge edges[3], int left, int right, int y,
++                                float sample)
++{
++    int lo = left, hi = right;
++    for (unsigned i = 0; i < 3 && lo < hi; i++) {
++        bool first = a2xx_edge_inside(&edges[i], lo + (double)sample, y + (double)sample);
++        bool last = a2xx_edge_inside(&edges[i], hi - 1 + (double)sample, y + (double)sample);
++        if (first == last) {
++            if (!first) {
++                return 0;
++            }
++            continue;
++        }
++        int a = lo, b = hi - 1;
++        while (a + 1 < b) {
++            int mid = a + (b - a) / 2;
++            if (a2xx_edge_inside(&edges[i], mid + (double)sample, y + (double)sample) ==
++                first) {
++                a = mid;
++            } else {
++                b = mid;
++            }
++        }
++        if (first) {
++            hi = b;
++        } else {
++            lo = b;
++        }
++    }
++    return (lo - left) | ((uint32_t)(hi - left) << 16);
++}
++
++static const uint32_t *a2xx_try_metal(QcomA2xxDrawContext *c, A2xxInvocation vertex[3],
++                                      const float reciprocal_w[3], const float basis[2][2],
++                                      float determinant, const A2xxCoverageEdge edges[3],
++                                      bool rectangle, int left, int top, int right,
++                                      int bottom, unsigned pitch, float sample_offset,
++                                      bool blending)
++{
++    unsigned slot = 0;
++    bool tint = false;
++    const uint32_t *regs = c->registers;
++    uint32_t color = regs[A2XX_COLOR_INFO], base = color & 0xfffff000u;
++    uint64_t limit = base + ((uint64_t)(bottom - 1) * pitch + right) * 4;
++    if ((right - left) * (bottom - top) < 2048 || limit > c->gmem_bytes ||
++        ((color >> 9) & 3) > 1 || !a2xx_metal_program(c, &slot, &tint)) {
++        return NULL;
++    }
++    const uint32_t *tex = regs + A2XX_FETCH_CONSTANTS + slot * 6;
++    A2xxMetalParams p = {
++        .left = left,
++        .top = top,
++        .width = right - left,
++        .height = bottom - top,
++        .texture_width = (tex[2] & 8191) + 1,
++        .texture_height = ((tex[2] >> 13) & 8191) + 1,
++        .texture_pitch = ((tex[0] >> 22) & 511) * 32,
++        .tiled = tex[0] >> 31,
++        .endian = (tex[1] >> 6) & 3,
++        .format = tex[1] & 63,
++        .swizzle = (tex[3] >> 1) & 0xfff,
++        .clamp_x = (tex[0] >> 10) & 7,
++        .clamp_y = (tex[0] >> 13) & 7,
++        .bilinear = (tex[3] >> 21) & 3,
++        .modulate = tint,
++        .perspective = regs[A2XX_VIEWPORT_CONTROL] == 0x43f,
++        .blending = blending,
++        .blend = regs[A2XX_BLEND_CONTROL],
++        .swap = (color >> 9) & 3,
++        .x0 = vertex[0].exported[A2XX_POSITION_EXPORT][0],
++        .y0 = vertex[0].exported[A2XX_POSITION_EXPORT][1],
++        .determinant = determinant,
++        .sample_offset = sample_offset,
++    };
++    if ((tex[0] & 0x3ff) != 2 || (p.format != 6 && p.format != 2) || (tex[3] & 0x7e000) ||
++        (tex[5] & 0x600) != 0x200 || p.texture_width > p.texture_pitch ||
++        p.texture_pitch > A2XX_MAX_DIMENSION || p.texture_height > A2XX_MAX_DIMENSION ||
++        p.bilinear > 1 || p.bilinear != ((tex[3] >> 19) & 3) ||
++        (p.clamp_x != 0 && p.clamp_x != 2) || (p.clamp_y != 0 && p.clamp_y != 2)) {
++        return NULL;
++    }
++    for (unsigned i = 0; i < 4; i++) {
++        if (((p.swizzle >> (3 * i)) & 7) == 6) {
++            return NULL;
++        }
++    }
++    if (c->upload_endian_workaround && p.format == 6 && p.endian == 1) {
++        p.endian = 0;
++    }
++    size_t texels = p.tiled ? ROUND_UP(p.texture_height, 32) * p.texture_pitch
++                            : (p.texture_height - 1) * p.texture_pitch + p.texture_width;
++    p.texture_bytes = ROUND_UP(texels * (p.format == 2 ? 1 : 4), 4);
++    memcpy(p.basis, basis, sizeof(p.basis));
++    memcpy(p.reciprocal_w, reciprocal_w, sizeof(p.reciprocal_w));
++    for (unsigned i = 0; i < 3; i++) {
++        memcpy(p.varying[i], vertex[i].exported[0], sizeof(p.varying[i]));
++    }
++    g_autofree uint32_t *spans = g_new(uint32_t, p.height);
++    for (unsigned y = 0; y < p.height; y++) {
++        spans[y] = rectangle ? p.width << 16
++                             : a2xx_metal_span(edges, left, right, top + y, sample_offset);
++    }
++    uint32_t *target = c->gmem + base / 4 + top * pitch + left;
++    return qcom_a2xx_metal_render(c, &p, tex[1] & 0xfffff000u, spans, target, pitch,
++                                  rectangle);
++}
++#endif
++
+ static bool a2xx_primitive(QcomA2xxDrawContext *context,
+                             const uint32_t indices[3], bool rectangle)
+ {
+@@ -1069,6 +1248,29 @@
+     if (resolve && context->fast_resolve) {
+         return a2xx_resolve(context, pitch, left, top, right, bottom);
+     }
++#ifdef CONFIG_DARWIN
++    const uint32_t *metal_output = NULL;
++    uint32_t *metal_target = NULL;
++    /* Detailed trace events report the first sampled texel and the first
++     * covered fragment. Preserve those probes through the reference path. */
++    if (context->metal && gmem &&
++        !trace_event_get_state_backends(TRACE_QCOM_MDP4_PROBE_TEXEL) &&
++        !trace_event_get_state_backends(TRACE_QCOM_MDP4_PROBE_PRIMITIVE)) {
++        metal_output = a2xx_try_metal(context, vertex, reciprocal_w, basis, determinant,
++                                      edges, rectangle, left, top, right, bottom, pitch,
++                                      sample_offset, blending);
++        if (metal_output) {
++            metal_target = context->gmem + (color & 0xfffff000U) / 4 + top * pitch + left;
++            if (!context->metal_verify) {
++                for (int y = 0; y < bottom - top; y++) {
++                    memcpy(metal_target + y * pitch, metal_output + y * (right - left),
++                           (right - left) * sizeof(uint32_t));
++                }
++                return true;
++            }
++        }
++    }
++#endif
+     for (unsigned parameter = 0; parameter < A2XX_MAX_PARAMETERS; parameter++) {
+         if (vertex[0].export_mask[parameter] |
+             vertex[1].export_mask[parameter] |
+@@ -1248,6 +1450,27 @@
+             return a2xx_fail(context, "render target write", pending[index].address);
+         }
+     }
++#ifdef CONFIG_DARWIN
++    if (metal_output) {
++        uint64_t differences = 0;
++        unsigned max_delta = 0;
++        for (int y = 0; y < bottom - top; y++) {
++            for (int x = 0; x < right - left; x++) {
++                uint32_t gpu = metal_output[y * (right - left) + x],
++                         cpu = metal_target[y * pitch + x];
++                if (gpu != cpu) {
++                    differences++;
++                    for (unsigned shift = 0; shift < 32; shift += 8) {
++                        int delta = (int)((gpu >> shift) & 255) - (int)((cpu >> shift) & 255);
++                        max_delta = MAX(max_delta, (unsigned)abs(delta));
++                    }
++                }
++            }
++        }
++        qcom_a2xx_metal_compare(context->metal, (bottom - top) * (right - left), differences,
++                                max_delta);
++    }
++#endif
+     if (pixel_count) {
+         trace_qcom_mdp4_probe_primitive(rectangle | (resolve << 1), color, pitch,
+             regs[A2XX_RASTER_CONTROL], regs[A2XX_COLOR_CONTROL], blend,
+diff --git a/hw/display/qcom-adreno-metal-layout.h b/hw/display/qcom-adreno-metal-layout.h
+new file mode 100644
+--- /dev/null
++++ b/hw/display/qcom-adreno-metal-layout.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* Shared argument layout for the host and Metal Shading Language. */
++#ifndef QCOM_ADRENO_METAL_LAYOUT_H
++#define QCOM_ADRENO_METAL_LAYOUT_H
++
++typedef struct A2xxMetalParams {
++    unsigned left, top, width, height;
++    unsigned texture_width, texture_height, texture_pitch, texture_bytes;
++    unsigned tiled, format, endian, swizzle;
++    unsigned clamp_x, clamp_y, bilinear, modulate;
++    unsigned perspective, blending, blend, swap;
++    float x0, y0, basis[2][2], determinant, sample_offset;
++    float reciprocal_w[3], varying[3][4];
++} A2xxMetalParams;
++
++#endif
+diff --git a/hw/display/qcom-adreno-metal.h b/hw/display/qcom-adreno-metal.h
+new file mode 100644
+--- /dev/null
++++ b/hw/display/qcom-adreno-metal.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef QCOM_ADRENO_METAL_H
++#define QCOM_ADRENO_METAL_H
++
++#include "qapi/error.h"
++#include "hw/display/qcom-adreno-a2xx.h"
++#include "qcom-adreno-metal-layout.h"
++
++QcomA2xxMetal *qcom_a2xx_metal_new(Error **errp);
++void qcom_a2xx_metal_free(QcomA2xxMetal *m);
++char *qcom_a2xx_metal_stats(QcomA2xxMetal *m);
++void qcom_a2xx_metal_begin_draw(QcomA2xxMetal *m);
++
++/* Work is staged outside guest memory until every GPU thread succeeds. */
++const uint32_t *qcom_a2xx_metal_render(QcomA2xxDrawContext *context, const A2xxMetalParams *p,
++                                       uint32_t texture_base, const uint32_t *spans,
++                                       const uint32_t *target, unsigned target_pitch,
++                                       bool rectangle);
++void qcom_a2xx_metal_compare(QcomA2xxMetal *m, uint64_t pixels, uint64_t differences,
++                             unsigned max_delta);
++#endif
+diff --git a/hw/display/qcom-adreno-metal.m b/hw/display/qcom-adreno-metal.m
+new file mode 100644
+--- /dev/null
++++ b/hw/display/qcom-adreno-metal.m
+@@ -0,0 +1,179 @@
++/*
++ * Execute a validated subset of A2xx fragment programs on the host Metal GPU.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/datadir.h"
++#include "qcom-adreno-metal.h"
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++
++struct QcomA2xxMetal {
++    id<MTLDevice> device;
++    id<MTLCommandQueue> queue;
++    id<MTLComputePipelineState> pipeline;
++    id<MTLBuffer> texture, target, spans, invalid;
++    bool texture_valid;
++    uint32_t texture_base;
++    size_t texture_bytes;
++    uint64_t dispatches, staged_bytes, gpu_ns, rejected;
++    uint64_t verified, differences;
++    unsigned max_delta;
++};
++
++QcomA2xxMetal *qcom_a2xx_metal_new(Error **errp)
++{
++    @autoreleasepool {
++        NSError *error = nil;
++        g_autofree char *path =
++            qemu_find_file(QEMU_FILE_TYPE_BIOS, "qcom-adreno-a2xx.metallib");
++        QcomA2xxMetal *m = g_new0(QcomA2xxMetal, 1);
++        m->device = MTLCreateSystemDefaultDevice();
++        if (!path || !m->device) {
++            error_setg(errp, "Adreno Metal needs a Metal GPU and qcom-adreno-a2xx.metallib "
++                             "in the QEMU data directory");
++            qcom_a2xx_metal_free(m);
++            return NULL;
++        }
++        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
++        id<MTLLibrary> library = [m->device newLibraryWithURL:url error:&error];
++        id<MTLFunction> function = [library newFunctionWithName:@"a2xx_fragment"];
++        if (function) {
++            m->pipeline = [m->device newComputePipelineStateWithFunction:function
++                                                                   error:&error];
++        }
++        [function release];
++        [library release];
++        m->queue = [m->device newCommandQueue];
++        m->invalid = [m->device newBufferWithLength:4 options:MTLResourceStorageModeShared];
++        if (!m->pipeline || !m->queue || !m->invalid) {
++            error_setg(errp, "Adreno Metal initialization failed on %s: %s",
++                       m->device.name.UTF8String,
++                       error.localizedDescription.UTF8String ?: "resource unavailable");
++            qcom_a2xx_metal_free(m);
++            return NULL;
++        }
++        fprintf(stderr, "Adreno Metal device: %s\n", m->device.name.UTF8String);
++        return m;
++    }
++}
++
++void qcom_a2xx_metal_free(QcomA2xxMetal *m)
++{
++    if (m) {
++        [m->invalid release];
++        [m->spans release];
++        [m->target release];
++        [m->texture release];
++        [m->pipeline release];
++        [m->queue release];
++        [m->device release];
++        g_free(m);
++    }
++}
++
++char *qcom_a2xx_metal_stats(QcomA2xxMetal *m)
++{
++    if (!m) {
++        return g_strdup("off");
++    }
++    return g_strdup_printf("dispatches=%" PRIu64 " gpu_ns=%" PRIu64 " texture_bytes=%" PRIu64
++                           " rejected=%" PRIu64 " checked_pixels=%" PRIu64
++                           " different_pixels=%" PRIu64 " max_channel_delta=%u",
++                           m->dispatches, m->gpu_ns, m->staged_bytes, m->rejected,
++                           m->verified, m->differences, m->max_delta);
++}
++
++void qcom_a2xx_metal_compare(QcomA2xxMetal *m, uint64_t pixels, uint64_t differences,
++                             unsigned max_delta)
++{
++    m->verified += pixels;
++    m->differences += differences;
++    m->max_delta = MAX(m->max_delta, max_delta);
++}
++
++void qcom_a2xx_metal_begin_draw(QcomA2xxMetal *m)
++{
++    if (m) {
++        /* Texture snapshots never outlive the guest DRAW_INDX command. */
++        m->texture_valid = false;
++    }
++}
++
++static bool ensure_buffer(QcomA2xxMetal *m, id<MTLBuffer> *buffer, size_t length)
++{
++    if (*buffer && [*buffer length] >= length) {
++        return true;
++    }
++    [*buffer release];
++    *buffer = [m->device newBufferWithLength:ROUND_UP(length, 4096)
++                                     options:MTLResourceStorageModeShared];
++    return *buffer != nil;
++}
++
++const uint32_t *qcom_a2xx_metal_render(QcomA2xxDrawContext *context, const A2xxMetalParams *p,
++                                       uint32_t texture_base, const uint32_t *spans,
++                                       const uint32_t *target, unsigned target_pitch,
++                                       bool rectangle)
++{
++    QcomA2xxMetal *m = context->metal;
++    @autoreleasepool {
++        if (!m->texture_valid || m->texture_base != texture_base ||
++            m->texture_bytes != p->texture_bytes) {
++            m->texture_valid = false;
++            if (!ensure_buffer(m, &m->texture, p->texture_bytes) ||
++                !context->read_bytes(context->opaque, texture_base, m->texture.contents,
++                                     p->texture_bytes)) {
++                m->rejected++;
++                return NULL;
++            }
++            m->staged_bytes += p->texture_bytes;
++            m->texture_base = texture_base;
++            m->texture_bytes = p->texture_bytes;
++            m->texture_valid = true;
++        }
++        if (!ensure_buffer(m, &m->target, (size_t)p->width * p->height * 4) ||
++            !ensure_buffer(m, &m->spans, p->height * 4)) {
++            m->rejected++;
++            return NULL;
++        }
++        uint32_t *output = m->target.contents;
++        if (p->blending || !rectangle) {
++            for (unsigned y = 0; y < p->height; y++) {
++                memcpy(output + y * p->width, target + y * target_pitch, p->width * 4);
++            }
++        }
++        memcpy(m->spans.contents, spans, p->height * 4);
++        *(uint32_t *)m->invalid.contents = 0;
++        id<MTLCommandBuffer> cmd = [m->queue commandBuffer];
++        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
++        if (!cmd || !enc) {
++            m->rejected++;
++            return NULL;
++        }
++        [enc setComputePipelineState:m->pipeline];
++        [enc setBytes:p length:sizeof(*p) atIndex:0];
++        [enc setBuffer:m->spans offset:0 atIndex:1];
++        [enc setBuffer:m->texture offset:0 atIndex:2];
++        [enc setBuffer:m->target offset:0 atIndex:3];
++        [enc setBuffer:m->invalid offset:0 atIndex:4];
++        NSUInteger width = m->pipeline.threadExecutionWidth;
++        NSUInteger height = MIN(8ul, m->pipeline.maxTotalThreadsPerThreadgroup / width);
++        [enc dispatchThreads:MTLSizeMake(p->width, p->height, 1)
++            threadsPerThreadgroup:MTLSizeMake(width, height, 1)];
++        [enc endEncoding];
++        [cmd commit];
++        [cmd waitUntilCompleted];
++        if (cmd.status != MTLCommandBufferStatusCompleted ||
++            *(const uint32_t *)m->invalid.contents) {
++            m->rejected++;
++            return NULL;
++        }
++        m->dispatches++;
++        if (cmd.GPUEndTime > cmd.GPUStartTime) {
++            m->gpu_ns += (uint64_t)((cmd.GPUEndTime - cmd.GPUStartTime) * 1e9);
++        }
++        return output;
++    }
++}
+diff --git a/hw/display/qcom-adreno-metal.metal b/hw/display/qcom-adreno-metal.metal
+new file mode 100644
+--- /dev/null
++++ b/hw/display/qcom-adreno-metal.metal
+@@ -0,0 +1,165 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include <metal_stdlib>
++#include "qcom-adreno-metal-layout.h"
++using namespace metal;
++
++static uint texel_offset(uint x, uint y, uint pitch, uint bpp)
++{
++    uint outer = (((y >> 5) * (pitch >> 5)) + (x >> 5)) << 6;
++    uint inner = (((y >> 1) & 7) << 3) | (x & 7);
++    uint bytes = (outer | inner) * bpp;
++    uint pipe = ((x >> 3) & 3) ^ (((y >> 3) & 1) << 1);
++    return (bytes & 15) | ((y & 1) << 4) | ((bytes & 16) << 1) | (pipe << 6) |
++           ((bytes & 224) << 3) | ((y & 16) << 7) | ((bytes & ~255u) << 4);
++}
++
++static float4 unpack_color(uint word)
++{
++    return float4((uint4(word) >> uint4(0, 8, 16, 24)) & 255) / 255.0f;
++}
++
++static int axis(int pos, int extent, uint clamp_mode)
++{
++    if (clamp_mode == 0) {
++        int wrapped = pos % extent;
++        return wrapped < 0 ? wrapped + extent : wrapped;
++    }
++    return clamp(pos, 0, extent - 1);
++}
++
++static float4 texel(constant A2xxMetalParams &p, device const uint *texture, int2 xy,
++                    device atomic_uint *invalid)
++{
++    uint x = axis(xy.x, p.texture_width, p.clamp_x);
++    uint y = axis(xy.y, p.texture_height, p.clamp_y);
++    uint bpp = p.format == 2 ? 1 : 4;
++    uint offset =
++        p.tiled ? texel_offset(x, y, p.texture_pitch, bpp) : (y * p.texture_pitch + x) * bpp;
++    if (offset / 4 >= p.texture_bytes / 4) {
++        atomic_store_explicit(invalid, 1u, memory_order_relaxed);
++        return 0;
++    }
++    uint word = texture[offset / 4];
++    if (p.endian == 1 || p.endian == 2) {
++        word = ((word & 0x00ff00ff) << 8) | ((word >> 8) & 0x00ff00ff);
++    }
++    if (p.endian == 2 || p.endian == 3) {
++        word = (word << 16) | (word >> 16);
++    }
++    float4 channels = unpack_color(word);
++    if (p.format == 2) {
++        channels = float4(channels[offset & 3], 0, 0, 1);
++    }
++    float4 color = 0;
++    for (uint i = 0; i < 4; i++) {
++        uint sel = (p.swizzle >> (3 * i)) & 7;
++        color[i] = sel < 4 ? channels[sel] : float(sel == 5);
++    }
++    return color;
++}
++
++static float blend_factor(uint factor, uint component, float4 src, float4 dst)
++{
++    switch (factor) {
++    case 1:
++        return 1;
++    case 4:
++        return src[component];
++    case 5:
++        return 1 - src[component];
++    case 6:
++        return src.a;
++    case 7:
++        return 1 - src.a;
++    case 8:
++        return dst[component];
++    case 9:
++        return 1 - dst[component];
++    case 10:
++        return dst.a;
++    case 11:
++        return 1 - dst.a;
++    default:
++        return 0;
++    }
++}
++
++kernel void a2xx_fragment(constant A2xxMetalParams &p [[buffer(0)]],
++                          device const uint *spans [[buffer(1)]],
++                          device const uint *texture [[buffer(2)]],
++                          device uint *target [[buffer(3)]],
++                          device atomic_uint *invalid [[buffer(4)]],
++                          uint2 pos [[thread_position_in_grid]])
++{
++    if (pos.x >= p.width || pos.y >= p.height) {
++        return;
++    }
++    uint span = spans[pos.y];
++    if (pos.x < (span & 65535) || pos.x >= (span >> 16)) {
++        return;
++    }
++    float dx = float(pos.x + p.left) + p.sample_offset - p.x0;
++    float dy = float(pos.y + p.top) + p.sample_offset - p.y0;
++    float u = (dx * p.basis[1][1] - p.basis[1][0] * dy) / p.determinant;
++    float v = (p.basis[0][0] * dy - dx * p.basis[0][1]) / p.determinant;
++    if (p.perspective) {
++        float den =
++            (1 - u - v) * p.reciprocal_w[0] + u * p.reciprocal_w[1] + v * p.reciprocal_w[2];
++        u = u * p.reciprocal_w[1] / den;
++        v = v * p.reciprocal_w[2] / den;
++    }
++    float4 attr;
++    for (uint i = 0; i < 4; i++) {
++        attr[i] = p.varying[0][i] + u * (p.varying[1][i] - p.varying[0][i]) +
++                  v * (p.varying[2][i] - p.varying[0][i]);
++    }
++    float2 ext = float2(p.texture_width, p.texture_height);
++    float2 uv = attr.xy * ext;
++    if (!all(isfinite(uv)) || (p.modulate && !all(isfinite(attr.zw)))) {
++        atomic_store_explicit(invalid, 1u, memory_order_relaxed);
++        return;
++    }
++    for (uint i = 0; i < 2; i++) {
++        if ((i ? p.clamp_y : p.clamp_x) == 0) {
++            uv[i] = fmod(uv[i], ext[i]);
++            if (uv[i] < 0) {
++                uv[i] += ext[i];
++            }
++        } else {
++            uv[i] = clamp(uv[i], 0.0f, ext[i]);
++        }
++    }
++    float4 src = 0;
++    if (p.bilinear) {
++        uv -= 0.5f;
++        int2 orig = int2(floor(uv));
++        float2 frac = uv - float2(orig);
++        for (uint tap = 0; tap < 4; tap++) {
++            int2 off = int2(tap & 1, tap >> 1);
++            float weight = (off.x ? frac.x : 1 - frac.x) * (off.y ? frac.y : 1 - frac.y);
++            src += weight * texel(p, texture, orig + off, invalid);
++        }
++    } else {
++        src = texel(p, texture, int2(floor(uv)), invalid);
++    }
++    if (p.modulate) {
++        src *= attr.zzzw;
++    }
++    uint idx = pos.y * p.width + pos.x;
++    if (p.blending) {
++        float4 dst = unpack_color(target[idx]);
++        if (p.swap) {
++            dst = dst.bgra;
++        }
++        for (uint i = 0; i < 4; i++) {
++            uint factors = p.blend >> (i == 3 ? 16 : 0);
++            src[i] = src[i] * blend_factor(factors & 31, i, src, dst) +
++                     dst[i] * blend_factor((factors >> 8) & 31, i, src, dst);
++        }
++    }
++    if (p.swap) {
++        src = src.bgra;
++    }
++    uint4 b = uint4(clamp(src, 0.0f, 1.0f) * 255.0f + .5f);
++    target[idx] = b.x | (b.y << 8) | (b.z << 16) | (b.w << 24);
++}

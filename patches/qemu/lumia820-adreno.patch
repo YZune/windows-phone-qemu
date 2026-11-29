@@ -1,0 +1,269 @@
+Subject: [PATCH] hw/display: render the Lumia 820 retail Adreno 225 path
+
+diff --git a/hw/display/qcom-mdp4-probe.c b/hw/display/qcom-mdp4-probe.c
+--- a/hw/display/qcom-mdp4-probe.c
++++ b/hw/display/qcom-mdp4-probe.c
+@@ -127,6 +127,9 @@
+ #define ADRENO_PERIPHID1 0xfe4
+ #define ADRENO_PERIPHID2 0xfe8
+ #define ADRENO_PATCH_RELEASE 0x4
++#define ADRENO_A225 0x02020500U
++#define RBBM_SOFT_RESET 0xf0
++#define RBBM_RESET_CP (1U << 0)
+ 
+ /* A2xx command-processor register offsets are byte addresses here. */
+ #define CP_RB_BASE 0x700
+@@ -586,29 +589,69 @@
+ {
+     QcomMdp4ProbeState *s = opaque;
+     uint32_t *regs = s->banks[MDP_BANK].registers;
++    uint32_t completed = 0;
+ 
+     if (!(regs[MDP_LCDC_ENABLE / 4] & 1)) {
+         return;
+     }
++    /*
++     * Panel timing continues while the overlay is idle. Command-mode
++     * miniports wait for a read-pointer interrupt before their first flush.
++     */
++    regs[MDP_INTR_STATUS / 4] |= MDP_IRQ_PRIMARY_VSYNC | MDP_IRQ_PRIMARY_RDPTR;
+     if (qcom_probe_display_update(s)) {
+         /* FLUSH bits remain busy until the supported plane has reached a
+          * real frame boundary. The miniport polls these before completing
+          * a present. Preserve unsupported bits and pending failed scanout. */
+-        regs[MDP_OVERLAY_FLUSH / 4] &= ~(s->scanout_flush |
+-                                        MDP_OVERLAY0_FLUSH);
+-        /* Model read-pointer progress at frame granularity. The native
+-         * driver enables RDPTR as well as VSYNC and uses it to schedule
+-         * subsequent presents. Do not signal either on a failed scanout. */
+-        regs[MDP_INTR_STATUS / 4] |= MDP_IRQ_PRIMARY_VSYNC |
+-                                    MDP_IRQ_PRIMARY_RDPTR | MDP_IRQ_DMA_P_DONE;
+-        if (s->overlay_pending) {
+-            regs[MDP_INTR_STATUS / 4] |= MDP_IRQ_OVERLAY0_DONE;
+-            s->overlay_pending = false;
+-        }
+-        qcom_probe_update_mdp_irq(s);
+-    }
++        completed = s->scanout_flush | MDP_OVERLAY0_FLUSH;
++        regs[MDP_INTR_STATUS / 4] |= MDP_IRQ_DMA_P_DONE;
++    } else if (!regs[MDP_MIXER_CONFIG / 4]) {
++        /*
++         * A disconnected mixer still latches its configuration. There
++         * is no plane transfer or DMA completion for this commit.
++         */
++        completed = regs[MDP_OVERLAY_FLUSH / 4] & MDP_OVERLAY0_FLUSH;
++    }
++    regs[MDP_OVERLAY_FLUSH / 4] &= ~completed;
++    if ((completed & MDP_OVERLAY0_FLUSH) && s->overlay_pending) {
++        regs[MDP_INTR_STATUS / 4] |= MDP_IRQ_OVERLAY0_DONE;
++        s->overlay_pending = false;
++    }
++    qcom_probe_update_mdp_irq(s);
+     timer_mod(s->display_timer,
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MDP_FRAME_NS);
++}
++
++static void qcom_probe_latch_scanout(QcomMdp4ProbeState *s, uint32_t flush)
++{
++    uint32_t *regs = s->banks[MDP_BANK].registers;
++    uint32_t mixer = regs[MDP_MIXER_CONFIG / 4];
++    uint32_t pipes = flush & (MDP_RGB1_FLUSH | MDP_VIG1_FLUSH);
++    bool vig = (mixer & 0xf) == MDP_VIG1_MIXER0_BASE;
++    bool rgb = (mixer & 0xf00) == MDP_RGB1_MIXER0_BASE;
++    unsigned base, color;
++
++    /*
++     * Command-mode presents can flush the overlay alone. In that case,
++     * latch the single base pipe routed to mixer 0.
++     */
++    if (!pipes && (flush & MDP_OVERLAY0_FLUSH) && vig != rgb) {
++        pipes = vig ? MDP_VIG1_FLUSH : MDP_RGB1_FLUSH;
++    }
++    vig = vig && (pipes & MDP_VIG1_FLUSH);
++    if (!vig && !(rgb && (pipes & MDP_RGB1_FLUSH))) {
++        return;
++    }
++    base = vig ? MDP_VIG1_BASE : MDP_RGB1_BASE;
++    color = vig ? MDP_VIG1_COLOR : MDP_RGB1_COLOR;
++    s->scanout_flush = vig ? MDP_VIG1_FLUSH : MDP_RGB1_FLUSH;
++    memcpy(s->scanout, &regs[base / 4], sizeof(s->scanout));
++    s->scanout_identity_csc = vig && qcom_probe_identity_csc(regs);
++    s->solid_color = regs[color / 4];
++    if (!s->console) {
++        s->console = qemu_graphic_console_create(DEVICE(s), 0,
++                                                  &qcom_probe_display_ops, s);
++    }
+ }
+ 
+ static bool qcom_probe_gpu_read32(QcomMdp4ProbeState *s, uint32_t address,
+@@ -773,6 +816,26 @@
+                              regs[CP_INT_CNTL / 4], pending);
+ }
+ 
++static void qcom_probe_reset_cp(QcomMdp4ProbeState *s)
++{
++    uint32_t *regs = s->banks[ADRENO_BANK].registers;
++
++    timer_del(s->command_timer);
++    memset(&regs[CP_RB_BASE / 4], 0, 0x100);
++    regs[CP_ME_CNTL / 4] = CP_ME_HALT;
++    memset(s->me_init, 0, sizeof(s->me_init));
++    s->me_initialized = false;
++    s->protected_mode = false;
++    s->draw_init_flags = 0;
++    s->shader_bases = 0;
++    memset(s->shader_instructions, 0, sizeof(s->shader_instructions));
++    memset(s->shader_words, 0, sizeof(s->shader_words));
++    s->stream_count = 0;
++    s->stall_reason = NULL;
++    s->draw_failure = NULL;
++    qcom_probe_update_gpu_irq(s);
++}
++
+ static uint32_t qcom_probe_stream_available(const QcomProbeCommandStream *stream)
+ {
+     return stream->ring ? (stream->end - stream->position) &
+@@ -880,6 +943,8 @@
+             .shader_words = {s->shader_words[0], s->shader_words[1]},
+             .gmem = s->gmem,
+             .gmem_bytes = sizeof(s->gmem),
++            .a225_absolute_constants =
++                (s->gpu_chip_id & 0xffffff00U) == ADRENO_A225,
+             .upload_endian_workaround = s->upload_endian_workaround,
+             .fast_resolve = s->fast_resolve,
+             .fast_fragments = s->fast_fragments,
+@@ -1118,7 +1183,8 @@
+     unsigned size_bits = regs[CP_RB_CNTL / 4] & 0x3f;
+     uint32_t ring_words;
+ 
+-    if ((regs[CP_ME_CNTL / 4] & CP_ME_HALT) || size_bits > 13) {
++    if ((regs[RBBM_SOFT_RESET / 4] & RBBM_RESET_CP) ||
++        (regs[CP_ME_CNTL / 4] & CP_ME_HALT) || size_bits > 13) {
+         return;
+     }
+     ring_words = 1U << (size_bits + 1);
+@@ -1265,6 +1331,9 @@
+     if (bank->index == ADRENO_BANK) {
+         QcomMdp4ProbeState *s = bank->owner;
+ 
++        if (offset == RBBM_SOFT_RESET && (value & RBBM_RESET_CP)) {
++            qcom_probe_reset_cp(s);
++        }
+         if (offset == CP_INT_ACK) {
+             bank->registers[CP_INT_STATUS / 4] &= ~value;
+         }
+@@ -1283,28 +1352,12 @@
+             qcom_probe_update_mdp_irq(s);
+         }
+         if (offset == MDP_OVERLAY_FLUSH &&
+-            (value & (MDP_RGB1_FLUSH | MDP_VIG1_FLUSH))) {
+-            bool vig = (value & MDP_VIG1_FLUSH) &&
+-                (bank->registers[MDP_MIXER_CONFIG / 4] & 0xf) ==
+-                    MDP_VIG1_MIXER0_BASE;
+-            unsigned base = vig ? MDP_VIG1_BASE : MDP_RGB1_BASE;
+-            unsigned color = vig ? MDP_VIG1_COLOR : MDP_RGB1_COLOR;
+-
+-            s->scanout_flush = vig ? MDP_VIG1_FLUSH : MDP_RGB1_FLUSH;
+-            memcpy(s->scanout, &bank->registers[base / 4], sizeof(s->scanout));
+-            s->scanout_identity_csc = vig &&
+-                                     qcom_probe_identity_csc(bank->registers);
+-            s->solid_color = bank->registers[color / 4];
+-            if (!s->console) {
+-                s->console = qemu_graphic_console_create(DEVICE(s), 0,
+-                                                          &qcom_probe_display_ops, s);
+-            }
+-        }
+-        if (offset == MDP_OVERLAY_FLUSH &&
+             (value & (MDP_RGB1_FLUSH | MDP_VIG1_FLUSH | MDP_OVERLAY0_FLUSH))) {
++            qcom_probe_latch_scanout(s, value);
+             s->overlay_pending = true;
+         }
+-        if (offset == MDP_OVERLAY_FLUSH || offset == MDP_LCDC_ENABLE) {
++        if ((offset == MDP_OVERLAY_FLUSH || offset == MDP_LCDC_ENABLE ||
++             offset == MDP_INTR_ENABLE) && !timer_pending(s->display_timer)) {
+             timer_mod(s->display_timer,
+                        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MDP_FRAME_NS);
+         }
+diff --git a/hw/display/qcom-adreno-a2xx.c b/hw/display/qcom-adreno-a2xx.c
+--- a/hw/display/qcom-adreno-a2xx.c
++++ b/hw/display/qcom-adreno-a2xx.c
+@@ -498,6 +498,8 @@
+                                                   A2XX_VS_CONSTANT_BASE] & 511;
+         unsigned constant_slot = 0;
+         int constant_index = base + index;
++        bool addressed;
++        bool address_register = instruction[1] & (1U << 29);
+ 
+         /* The first constant operand uses CONST_0_REL_ABS; subsequent
+          * constants use CONST_1_REL_ABS, regardless of their source slot. */
+@@ -506,12 +508,19 @@
+                 constant_slot = 1;
+             }
+         }
+-        if (instruction[1] & (1U << (31 - constant_slot))) {
+-            if (!(instruction[1] & (1U << 29)) ||
+-                !invocation->constant_address_valid) {
++        addressed = instruction[1] & (1U << (31 - constant_slot));
++        if (addressed) {
++            if (!address_register || !invocation->constant_address_valid) {
+                 return a2xx_fail(context, "ALU constant address mode", index);
+             }
+             constant_index += invocation->constant_address;
++        } else if (!stage && context->a225_absolute_constants &&
++                   address_register) {
++            /*
++             * The A225 vertex stream uses the shared literal registers
++             * for direct operands marked with the address-register bit.
++             */
++            constant_index = index;
+         }
+ 
+         if (constant_index < 0 || constant_index >= 512) {
+@@ -1099,7 +1108,7 @@
+                           0.5f : 0.0f;
+ 
+     if ((color & 15) != 5 || (color & 0x980) ||
+-        (regs[A2XX_SURFACE_INFO] & ~0x3fffU) || !pitch ||
++        (regs[A2XX_SURFACE_INFO] & ~0x3fffU) ||
+         pitch > A2XX_MAX_DIMENSION || (pitch & 31) ||
+         (!resolve && regs[A2XX_MODE_CONTROL] != 4) ||
+         (regs[A2XX_DEPTH_CONTROL] & 7) ||
+@@ -1241,6 +1250,10 @@
+     }
+     if (right <= left || bottom <= top) {
+         return true; /* Fully clipped draw has no memory effects. */
++    }
++    /* A color-only draw to a zero-width target has no fragment stores. */
++    if (!resolve && !pitch) {
++        return true;
+     }
+     if (right > pitch || (right - left) * (bottom - top) > A2XX_MAX_PIXELS) {
+         return a2xx_fail(context, "rectangle bounds", right);
+@@ -1517,11 +1530,12 @@
+ bool qcom_a2xx_draw_auto_triangles(QcomA2xxDrawContext *context,
+                                     unsigned vertex_count)
+ {
+-    /* AUTO_INDEX supplies consecutive vertex IDs, without an index buffer.
++    /*
++     * AUTO_INDEX supplies consecutive vertex IDs without an index buffer.
+      * A list starts a new triangle every three vertices and keeps their
+-     * submitted winding. Use the same work bound as the indexed list. */
+-    if (!vertex_count || vertex_count > A2XX_MAX_TRIANGLE_INDICES ||
+-        vertex_count % 3) {
++     * submitted winding. An empty list emits no primitives.
++     */
++    if (vertex_count > A2XX_MAX_TRIANGLE_INDICES || vertex_count % 3) {
+         return a2xx_fail(context, "auto triangle vertex bounds", vertex_count);
+     }
+     for (unsigned vertex = 0; vertex < vertex_count; vertex += 3) {
+diff --git a/include/hw/display/qcom-adreno-a2xx.h b/include/hw/display/qcom-adreno-a2xx.h
+--- a/include/hw/display/qcom-adreno-a2xx.h
++++ b/include/hw/display/qcom-adreno-a2xx.h
+@@ -13,6 +13,7 @@
+     unsigned shader_words[2];
+     uint32_t *gmem;
+     size_t gmem_bytes;
++    bool a225_absolute_constants;
+     /* Opt-in diagnostic for QCDX CPU uploads; not a general endian rule. */
+     bool upload_endian_workaround;
+     bool fast_resolve;

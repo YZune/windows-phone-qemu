@@ -1,0 +1,889 @@
+diff --git a/hw/arm/lumia800.c b/hw/arm/lumia800.c
+new file mode 100644
+--- /dev/null
++++ b/hw/arm/lumia800.c
+@@ -0,0 +1,733 @@
++/*
++ * Local Lumia 800 (Sea Ray) Windows CE kernel bring-up machine.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "qemu/log.h"
++#include "qemu/units.h"
++#include "hw/core/boards.h"
++#include "hw/core/cpu.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/irq.h"
++#include "system/reset.h"
++#include "hw/core/sysbus.h"
++#include "system/address-spaces.h"
++#include "target/arm/cpu.h"
++
++#define SEARAY_BANK_SIZE (256 * MiB)
++#define SEARAY_BANK1 0x40000000
++#define SEARAY_IMEM 0x80000000
++#define SEARAY_IMEM_SIZE (256 * KiB)
++#define SEARAY_EBI2_CS6 0x8e000000
++#define SEARAY_MMIO SEARAY_EBI2_CS6
++#define MSM7X30_CSR_PA 0xc0100000
++#define MSM7X30_ACC_PA 0xc0101000
++#define MSM7X30_SAW_PA 0xc0102000
++#define MSM7X30_VIC_PA 0xc0080000
++#define MSM7X30_GCC_PA 0xc0182000
++#define MSM7X30_SMEM_PA 0x00100000
++#define MSM7X30_SMEM_SIZE MiB
++#define MSM7X30_SMEM_TOC 0xd0
++#define VIC_BANKS 4
++#define VIC_LINES (VIC_BANKS * 32)
++#define MMIO_LOG_LIMIT 128
++#define SEARAY_MMIO_SIZE (UINT64_C(0x100000000) - SEARAY_MMIO)
++
++#define TYPE_SEARAY_MACHINE MACHINE_TYPE_NAME("lumia800")
++OBJECT_DECLARE_SIMPLE_TYPE(SeaRayState, SEARAY_MACHINE)
++
++typedef struct SeaRayVic {
++    uint32_t select[VIC_BANKS];
++    uint32_t enable[VIC_BANKS];
++    uint32_t type[VIC_BANKS];
++    uint32_t polarity[VIC_BANKS];
++    uint32_t raw[VIC_BANKS];
++    uint32_t edges[VIC_BANKS];
++    uint32_t soft[VIC_BANKS];
++    uint32_t priority[VIC_LINES];
++    uint32_t master;
++    uint32_t config;
++    uint32_t no_pending;
++} SeaRayVic;
++
++struct SeaRayState {
++    MachineState parent;
++    MemoryRegion bank0;
++    MemoryRegion bank1;
++    MemoryRegion imem;
++    MemoryRegion mmio;
++    MemoryRegion vic_mmio;
++    SeaRayVic vic;
++    ARMCPU *cpu;
++    qemu_irq cpu_irq;
++    qemu_irq cpu_fiq;
++    qemu_irq *vic_inputs;
++    uint32_t acc[9];
++    uint32_t saw[15];
++    uint16_t ebi2_latch[2];
++    uint32_t rpc_message;
++    uint32_t rpc_xid;
++    uint32_t npa_handle;
++    uint32_t npa_log_count;
++    GHashTable *logged_reads;
++    GHashTable *logged_writes;
++};
++
++static uint32_t vic_pending(SeaRayVic *vic, unsigned bank)
++{
++    return (vic->raw[bank] & ~vic->type[bank]) |
++           (vic->edges[bank] & vic->type[bank]) | vic->soft[bank];
++}
++
++static void vic_update(SeaRayState *s)
++{
++    SeaRayVic *vic = &s->vic;
++    uint32_t best = vic->no_pending;
++    uint32_t best_priority = UINT32_MAX;
++    bool irq = false;
++    bool fiq = false;
++
++    for (unsigned bank = 0; bank < VIC_BANKS; bank++) {
++        uint32_t pending = vic_pending(vic, bank) & vic->enable[bank];
++        uint32_t irqs = pending & ~vic->select[bank];
++
++        fiq |= (vic->master & 2) && (pending & vic->select[bank]);
++        if (!(vic->master & 1)) {
++            continue;
++        }
++        while (irqs) {
++            unsigned line = bank * 32 + ctz32(irqs);
++
++            if (!irq || vic->priority[line] < best_priority) {
++                best = line;
++                best_priority = vic->priority[line];
++            }
++            irqs &= irqs - 1;
++            irq = true;
++        }
++    }
++    s->cpu->env.cp15.c15_scorpion_irq_vector = best << 2;
++    qemu_set_irq(s->cpu_irq, irq);
++    qemu_set_irq(s->cpu_fiq, fiq);
++}
++
++static void vic_set_input(void *opaque, int line, int level)
++{
++    SeaRayState *s = opaque;
++    unsigned bank = line / 32;
++    uint32_t bit = UINT32_C(1) << (line % 32);
++
++    if (level) {
++        s->vic.edges[bank] |= bit & ~s->vic.raw[bank];
++        s->vic.raw[bank] |= bit;
++    } else {
++        s->vic.raw[bank] &= ~bit;
++    }
++    vic_update(s);
++}
++
++static uint64_t vic_read(void *opaque, hwaddr offset, unsigned size)
++{
++    SeaRayState *s = opaque;
++    SeaRayVic *vic = &s->vic;
++    unsigned bank = (offset & 0xf) / 4;
++    uint32_t pending = vic_pending(vic, bank);
++
++    if (offset >= 0x200 && offset < 0x200 + VIC_LINES * 4) {
++        return vic->priority[(offset - 0x200) / 4];
++    }
++    switch (offset & ~0xf) {
++    case 0x00: return vic->select[bank];
++    case 0x10: return vic->enable[bank];
++    case 0x40: return vic->type[bank];
++    case 0x50: return vic->polarity[bank];
++    case 0x80: return pending & vic->enable[bank] & ~vic->select[bank];
++    case 0x90: return pending & vic->enable[bank] & vic->select[bank];
++    case 0xa0: return pending;
++    }
++    switch (offset) {
++    case 0x60: return vic->no_pending;
++    case 0x68: return vic->master;
++    case 0x6c: return vic->config;
++    }
++    qemu_log_mask(LOG_UNIMP, "msm8255-vic: unhandled read +0x%" HWADDR_PRIx
++                  "\n", offset);
++    return 0;
++}
++
++static void vic_write(void *opaque, hwaddr offset, uint64_t value,
++                      unsigned size)
++{
++    SeaRayState *s = opaque;
++    SeaRayVic *vic = &s->vic;
++    unsigned bank = (offset & 0xf) / 4;
++
++    if (offset >= 0x200 && offset < 0x200 + VIC_LINES * 4) {
++        vic->priority[(offset - 0x200) / 4] = value & 7;
++    } else if (offset == 0x60) {
++        vic->no_pending = value;
++    } else if (offset == 0x68) {
++        vic->master = value & 3;
++    } else if (offset == 0x6c) {
++        vic->config = value;
++    } else if (offset != 0xd8) {
++        switch (offset & ~0xf) {
++        case 0x00: vic->select[bank] = value; break;
++        case 0x10: vic->enable[bank] = value; break;
++        case 0x20: vic->enable[bank] &= ~value; break;
++        case 0x30: vic->enable[bank] |= value; break;
++        case 0x40: vic->type[bank] = value; break;
++        case 0x50: vic->polarity[bank] = value; break;
++        case 0xb0:
++            vic->edges[bank] &= ~value;
++            vic->soft[bank] &= ~value;
++            break;
++        case 0xc0: vic->soft[bank] |= value; break;
++        default:
++            qemu_log_mask(LOG_UNIMP, "msm8255-vic: unhandled write +0x%"
++                          HWADDR_PRIx "\n", offset);
++            return;
++        }
++    }
++    vic_update(s);
++}
++
++static const MemoryRegionOps vic_ops = {
++    .read = vic_read,
++    .write = vic_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void searay_reset(void *opaque)
++{
++    SeaRayState *s = opaque;
++
++    memset(&s->vic, 0, sizeof(s->vic));
++    memset(s->acc, 0, sizeof(s->acc));
++    memset(s->saw, 0, sizeof(s->saw));
++    memset(s->ebi2_latch, 0, sizeof(s->ebi2_latch));
++    s->rpc_message = s->rpc_xid = s->npa_handle = s->npa_log_count = 0;
++    s->acc[1] = 0x3000; /* Bank 1, PLL2, divide by 1. */
++    g_hash_table_remove_all(s->logged_reads);
++    g_hash_table_remove_all(s->logged_writes);
++    vic_update(s);
++}
++
++static uint64_t searay_mmio_read(void *opaque, hwaddr offset, unsigned size)
++{
++    SeaRayState *s = opaque;
++    hwaddr address = SEARAY_MMIO + offset;
++
++    if (address >= MSM7X30_ACC_PA && address < MSM7X30_ACC_PA + sizeof(s->acc)) {
++        return s->acc[(address - MSM7X30_ACC_PA) / 4];
++    }
++    if (address >= MSM7X30_SAW_PA && address < MSM7X30_SAW_PA + sizeof(s->saw)) {
++        if (address == MSM7X30_SAW_PA + 0x0c) {
++            return (s->saw[2] & 0xff) << 10;
++        }
++        return s->saw[(address - MSM7X30_SAW_PA) / 4];
++    }
++    if (address == SEARAY_EBI2_CS6 + 0x1aa && size <= 2) {
++        return size == 1 ? 0xff : 0xffff;
++    }
++    if (qemu_loglevel_mask(LOG_UNIMP) &&
++        g_hash_table_size(s->logged_reads) < MMIO_LOG_LIMIT &&
++        g_hash_table_add(s->logged_reads, GUINT_TO_POINTER((uint32_t)offset))) {
++        qemu_log_mask(LOG_UNIMP, "msm8255: unhandled read @0x%08" HWADDR_PRIx
++                      " (%u bytes)\n", SEARAY_MMIO + offset, size);
++    }
++    return 0;
++}
++
++static uint32_t smem_item(unsigned item, uint32_t minimum_size)
++{
++    hwaddr record = MSM7X30_SMEM_PA + MSM7X30_SMEM_TOC + 16 * item;
++    uint32_t offset = ldl_le_phys(&address_space_memory, record + 4);
++    uint32_t size = ldl_le_phys(&address_space_memory, record + 8);
++
++    if (ldl_le_phys(&address_space_memory, record) != 1 ||
++        offset >= MSM7X30_SMEM_SIZE || size < minimum_size ||
++        size > MSM7X30_SMEM_SIZE - offset) {
++        return 0;
++    }
++    return MSM7X30_SMEM_PA + offset;
++}
++
++/* The baseband stays offline. Publish only the boot and DEM state flags. */
++static void searay_modem_state(SeaRayState *s)
++{
++    uint32_t state = smem_item(0x55, 32);
++    uint32_t master, previous_master, slave, modem;
++
++    if (!state) {
++        qemu_log_mask(LOG_UNIMP, "msm8255: SMSM item is absent\n");
++        return;
++    }
++    modem = ldl_le_phys(&address_space_memory, state + 4);
++    slave = ldl_le_phys(&address_space_memory, state + 12);
++    previous_master = ldl_le_phys(&address_space_memory, state + 24);
++    master = previous_master & ~0x3f;
++    master |= 0x10;
++    if (slave & 0x08) {
++        master |= 0x04;
++    } else if (slave & 0x02) {
++        master |= 0x02;
++    } else if (slave & 0x40) {
++        master |= 0x08;
++    } else if (slave & 0x20) {
++        master |= 0x20;
++    } else if (slave & 0x11) {
++        master |= 1;
++    }
++    stl_le_phys(&address_space_memory, state + 4, 0x129);
++    stl_le_phys(&address_space_memory, state + 24, master);
++    if (modem != 0x129 || master != previous_master) {
++        qemu_irq_pulse(s->vic_inputs[27]);
++    }
++}
++
++/* MSM7x30 RPC router wire headers are little-endian, ONC RPC uses XDR. */
++#define RPC_HEADER 32
++#define RPC_MAX_BODY 512
++#define RPC_ROUTER_ADDRESS UINT32_C(0xfffffffe)
++#define NPA_PROGRAM 0x300000a4
++#define NPA_VERSION 0x00010001
++#define NPA_ENDPOINT 1
++#define NPA_CALLBACK_ENDPOINT 2
++
++typedef struct SeaRayRpcRoute {
++    uint32_t app_pid;
++    uint32_t app_cid;
++    uint32_t modem_pid;
++    uint32_t modem_cid;
++} SeaRayRpcRoute;
++
++static unsigned router_header(uint8_t *frame, const SeaRayRpcRoute *route,
++                              uint32_t type, unsigned payload_bytes)
++{
++    uint32_t header[] = { 1, type, route->modem_pid, route->modem_cid,
++                          0, payload_bytes, route->app_pid, route->app_cid };
++
++    for (unsigned i = 0; i < ARRAY_SIZE(header); i++) {
++        stl_le_p(frame + 4 * i, header[i]);
++    }
++    return RPC_HEADER;
++}
++
++static unsigned router_control(uint8_t *frame, SeaRayRpcRoute route,
++                               const uint32_t *words)
++{
++    route.app_cid = RPC_ROUTER_ADDRESS;
++    route.modem_cid = RPC_ROUTER_ADDRESS;
++    unsigned offset = router_header(frame, &route, words[0], 20);
++
++    for (unsigned i = 0; i < 5; i++) {
++        stl_le_p(frame + offset + 4 * i, words[i]);
++    }
++    return offset + 20;
++}
++
++static unsigned router_xdr(SeaRayState *s, uint8_t *frame,
++                           const SeaRayRpcRoute *route, const uint32_t *words,
++                           unsigned count)
++{
++    unsigned length = 4 * count;
++    unsigned offset = router_header(frame, route, 1, length + 4);
++    uint32_t marker = 0xc0000000 | ((++s->rpc_message & 0xff) << 16) | length;
++
++    stl_le_p(frame + offset, marker);
++    for (unsigned i = 0; i < count; i++) {
++        stl_be_p(frame + offset + 4 + 4 * i, words[i]);
++    }
++    return offset + 4 + length;
++}
++
++static bool xdr_skip_name(const uint8_t *body, unsigned length, unsigned *pos)
++{
++    if (length - *pos < 4) {
++        return false;
++    }
++    uint32_t count = ldl_be_p(body + *pos);
++
++    if (!count || count > length - *pos - 4) {
++        return false;
++    }
++    *pos += 4 + ROUND_UP(count, 4);
++    return *pos <= length;
++}
++
++static bool npa_rpc(SeaRayState *s, uint8_t *out, const uint8_t *payload,
++                    unsigned size, SeaRayRpcRoute route, unsigned *written)
++{
++    const uint8_t *body = payload + 4;
++    unsigned length = size >= 4 ? size - 4 : 0;
++    uint32_t result[9] = { 0, 1, 0, 0, 0, 0, 0 };
++    unsigned result_count = 7;
++    uint32_t callback = UINT32_MAX;
++    uint32_t object = 0;
++    uint32_t proc, present, handle;
++    unsigned pos = 40;
++
++    if (length < 24 || (ldl_le_p(payload) & 0xc000ffff) != (0xc0000000 | length)) {
++        return false;
++    }
++    if (route.modem_cid == NPA_CALLBACK_ENDPOINT && ldl_be_p(body + 4) == 1) {
++        return true;
++    }
++    if (route.modem_cid != NPA_ENDPOINT || length < 40 ||
++        ldl_be_p(body + 4) != 0 || ldl_be_p(body + 8) != 2 ||
++        ldl_be_p(body + 12) != NPA_PROGRAM || ldl_be_p(body + 16) != NPA_VERSION ||
++        ldl_be_p(body + 28) || ldl_be_p(body + 36)) {
++        return false;
++    }
++    result[0] = ldl_be_p(body);
++    proc = ldl_be_p(body + 20);
++    switch (proc) {
++    case 2: /* Define a node. */
++        if (length != 60) {
++            return false;
++        }
++        pos = 52;
++        break;
++    case 22: /* Define a named resource. */
++        if (!xdr_skip_name(body, length, &pos) || length - pos != 8) {
++            return false;
++        }
++        break;
++    case 3: /* Create a client and return its local handle. */
++        if (!xdr_skip_name(body, length, &pos) ||
++            !xdr_skip_name(body, length, &pos) || length - pos != 8) {
++            return false;
++        }
++        present = ldl_be_p(body + pos + 4);
++        if (present > 1 || s->npa_handle == UINT32_MAX) {
++            return false;
++        }
++        result_count = 8 + present;
++        result[7] = present;
++        result[8] = ++s->npa_handle;
++        break;
++    case 6: /* Report the state requested by a local client. */
++        if (length != 52) {
++            return false;
++        }
++        handle = ldl_be_p(body + 40);
++        present = ldl_be_p(body + 48);
++        if (!handle || handle > s->npa_handle || present > 1) {
++            return false;
++        }
++        result_count = 8 + present;
++        result[7] = present;
++        result[8] = ldl_be_p(body + 44);
++        break;
++    default:
++        return false;
++    }
++    if (proc == 2 || proc == 22) {
++        callback = ldl_be_p(body + pos);
++        object = ldl_be_p(body + pos + 4);
++    }
++    if (s->npa_log_count++ < 24) {
++        qemu_log_mask(LOG_UNIMP, "msm8255 NPA: completed procedure %u\n", proc);
++    }
++    *written = router_xdr(s, out, &route, result, result_count);
++    if (callback != UINT32_MAX) {
++        uint32_t call[] = { ++s->rpc_xid, 0, 2, 0x310000a4, NPA_VERSION, 1,
++                            0, 0, 0, 0, callback, object, 0, 0, 0 };
++
++        route.modem_cid = NPA_CALLBACK_ENDPOINT;
++        *written += router_xdr(s, out + *written, &route, call, ARRAY_SIZE(call));
++    }
++    return true;
++}
++
++static void ring_read(uint8_t *buf, unsigned count, uint32_t base,
++                      uint32_t index, uint32_t size)
++{
++    for (unsigned i = 0; i < count; i++) {
++        buf[i] = ldub_phys(&address_space_memory, base + (index + i) % size);
++    }
++}
++
++static void ring_write(const uint8_t *buf, unsigned count, uint32_t base,
++                       uint32_t index, uint32_t size)
++{
++    for (unsigned i = 0; i < count; i++) {
++        stb_phys(&address_space_memory, base + (index + i) % size, buf[i]);
++    }
++}
++
++static bool searay_router(SeaRayState *s, uint32_t channel,
++                          uint32_t fifo, uint32_t half)
++{
++    uint32_t tx_head = ldl_le_phys(&address_space_memory, channel + 16);
++    uint32_t tx_tail = ldl_le_phys(&address_space_memory, channel + 12);
++    uint32_t rx_head = ldl_le_phys(&address_space_memory, channel + 36);
++    uint32_t rx_tail = ldl_le_phys(&address_space_memory, channel + 32);
++    uint8_t input[RPC_HEADER + RPC_MAX_BODY];
++    uint8_t output[256];
++    bool changed = false;
++
++    if (tx_head >= half || tx_tail >= half || rx_head >= half || rx_tail >= half) {
++        return false;
++    }
++    while ((tx_head + half - tx_tail) % half >= RPC_HEADER &&
++           (rx_tail + half - rx_head - 1) % half >= sizeof(output)) {
++        const uint8_t *payload = input + RPC_HEADER;
++        unsigned written = 0;
++        uint32_t version, type, confirm, size;
++        SeaRayRpcRoute route;
++
++        ring_read(input, RPC_HEADER, fifo, tx_tail, half);
++        version = ldl_le_p(input);
++        type = ldl_le_p(input + 4);
++        route.app_pid = ldl_le_p(input + 8);
++        route.app_cid = ldl_le_p(input + 12);
++        confirm = ldl_le_p(input + 16);
++        size = ldl_le_p(input + 20);
++        route.modem_pid = ldl_le_p(input + 24);
++        route.modem_cid = ldl_le_p(input + 28);
++        if (version != 1 || size > RPC_MAX_BODY ||
++            (tx_head + half - tx_tail) % half < RPC_HEADER + size) {
++            break;
++        }
++        ring_read(input + RPC_HEADER, size, fifo, (tx_tail + RPC_HEADER) % half, half);
++        if (route.modem_cid == RPC_ROUTER_ADDRESS && size == 20 &&
++            ldl_le_p(payload) == type && type == 2) {
++            uint32_t hello[5] = { 2 };
++            uint32_t npa[5] = { 4, NPA_PROGRAM, NPA_VERSION,
++                                route.modem_pid, NPA_ENDPOINT };
++
++            written = router_control(output, route, hello);
++            written += router_control(output + written, route, npa);
++            qemu_log_mask(LOG_UNIMP, "msm8255 SMD: RPC router hello exchanged\n");
++        } else if (route.modem_cid == RPC_ROUTER_ADDRESS && size == 20 &&
++                   ldl_le_p(payload) == type && (type == 4 || type == 6)) {
++            /* Accept endpoint registration/removal on the application CPU. */
++        } else if (type == 1 && npa_rpc(s, output, payload, size, route, &written)) {
++            if (confirm) {
++                uint32_t resume[5] = { 7, route.modem_pid, route.modem_cid };
++
++                written += router_control(output + written, route, resume);
++            }
++        } else {
++            if (s->npa_log_count++ < 24) {
++                qemu_log_mask(LOG_UNIMP, "msm8255 SMD: unsupported router frame "
++                              "type=%u destination=0x%x size=%u\n",
++                              type, route.modem_cid, size);
++            }
++            break;
++        }
++        if (written) {
++            ring_write(output, written, fifo + half, rx_head, half);
++            rx_head = (rx_head + written) % half;
++            stl_le_phys(&address_space_memory, channel + 36, rx_head);
++            stb_phys(&address_space_memory, channel + 28, 1);
++        }
++        tx_tail = (tx_tail + RPC_HEADER + size) % half;
++        stl_le_phys(&address_space_memory, channel + 12, tx_tail);
++        stb_phys(&address_space_memory, channel + 29, 1);
++        changed = true;
++    }
++    return changed;
++}
++
++static void searay_smd(SeaRayState *s)
++{
++    uint32_t table = smem_item(13, 64 * 32);
++    bool changed = false;
++
++    if (!table) {
++        return;
++    }
++    for (unsigned i = 0; i < 64; i++) {
++        uint32_t rec = table + 32 * i;
++        uint32_t cid, channel, state;
++
++        if (!ldl_le_phys(&address_space_memory, rec + 28) ||
++            (ldl_le_phys(&address_space_memory, rec + 24) & 0xff)) {
++            continue;
++        }
++        cid = ldl_le_phys(&address_space_memory, rec + 20);
++        if (cid >= 64) {
++            continue;
++        }
++        channel = smem_item(14 + cid, 40);
++        if (!channel) {
++            continue;
++        }
++        state = ldl_le_phys(&address_space_memory, channel);
++        if (state != 1 && state != 2) {
++            continue;
++        }
++        if (ldl_le_phys(&address_space_memory, channel + 20) != 2) {
++            stl_le_phys(&address_space_memory, channel + 12, 0);
++            stl_le_phys(&address_space_memory, channel + 20, 2);
++            for (unsigned flag = 24; flag <= 26; flag++) {
++                stb_phys(&address_space_memory, channel + flag, 1);
++            }
++            stb_phys(&address_space_memory, channel + 30, 1);
++            qemu_log_mask(LOG_UNIMP, "msm8255 SMD: opened channel %u\n", cid);
++            changed = true;
++        }
++        if (state == 2) {
++            for (unsigned flag = 8; flag <= 10; flag++) {
++                stb_phys(&address_space_memory, channel + flag, 0);
++            }
++            if (cid == 2) {
++                hwaddr size_pa = MSM7X30_SMEM_PA + MSM7X30_SMEM_TOC +
++                                 16 * (338 + cid) + 8;
++                uint32_t bytes = ldl_le_phys(&address_space_memory, size_pa);
++                uint32_t fifo = smem_item(338 + cid, 2048);
++
++                if (fifo && !(bytes & 1) && bytes <= 128 * KiB) {
++                    changed |= searay_router(s, channel, fifo, bytes / 2);
++                }
++            }
++        }
++    }
++    if (changed) {
++        qemu_irq_pulse(s->vic_inputs[22]);
++    }
++}
++
++static void searay_mmio_write(void *opaque, hwaddr offset, uint64_t value,
++                              unsigned size)
++{
++    SeaRayState *s = opaque;
++    hwaddr address = SEARAY_MMIO + offset;
++
++    if (address >= MSM7X30_ACC_PA && address < MSM7X30_ACC_PA + sizeof(s->acc)) {
++        s->acc[(address - MSM7X30_ACC_PA) / 4] = value;
++        return;
++    }
++    if (address >= MSM7X30_SAW_PA && address < MSM7X30_SAW_PA + sizeof(s->saw)) {
++        s->saw[(address - MSM7X30_SAW_PA) / 4] = value;
++        return;
++    }
++    if (address == MSM7X30_GCC_PA + 8 && value == 1) {
++        searay_smd(s);
++        return;
++    }
++    if (address == MSM7X30_GCC_PA + 8 && value == 0x20) {
++        searay_modem_state(s);
++        return;
++    }
++    if (address == MSM7X30_GCC_PA + 4 && value == 0x3ff) {
++        return;
++    }
++    if (size == 2 && address == SEARAY_EBI2_CS6 + 0x17c) {
++        s->ebi2_latch[0] = value;
++        return;
++    }
++    if (size == 2 && address == SEARAY_EBI2_CS6 + 0x1b0) {
++        s->ebi2_latch[1] = value;
++        return;
++    }
++    if (qemu_loglevel_mask(LOG_UNIMP) &&
++        g_hash_table_size(s->logged_writes) < MMIO_LOG_LIMIT &&
++        g_hash_table_add(s->logged_writes, GUINT_TO_POINTER((uint32_t)offset))) {
++        qemu_log_mask(LOG_UNIMP, "msm8255: unhandled write @0x%08" HWADDR_PRIx
++                      " = 0x%08" PRIx64 " (%u bytes)\n",
++                      SEARAY_MMIO + offset, value, size);
++    }
++}
++
++static const MemoryRegionOps searay_mmio_ops = {
++    .read = searay_mmio_read,
++    .write = searay_mmio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void searay_init(MachineState *machine)
++{
++    SeaRayState *s = SEARAY_MACHINE(machine);
++    MemoryRegion *system_memory = get_system_memory();
++    DeviceState *gpt;
++
++    if (machine->ram_size != 2 * SEARAY_BANK_SIZE) {
++        error_report("Lumia 800 requires 512 MiB of RAM");
++        exit(EXIT_FAILURE);
++    }
++    s->cpu = ARM_CPU(cpu_create(machine->cpu_type));
++    s->cpu_irq = qdev_get_gpio_in(DEVICE(s->cpu), ARM_CPU_IRQ);
++    s->cpu_fiq = qdev_get_gpio_in(DEVICE(s->cpu), ARM_CPU_FIQ);
++    s->vic_inputs = qemu_allocate_irqs(vic_set_input, s, VIC_LINES);
++    memory_region_init_alias(&s->bank0, OBJECT(s), "msm8255.bank0",
++                             machine->ram, 0, SEARAY_BANK_SIZE);
++    memory_region_init_alias(&s->bank1, OBJECT(s), "msm8255.bank1",
++                             machine->ram, SEARAY_BANK_SIZE, SEARAY_BANK_SIZE);
++    memory_region_add_subregion(system_memory, 0, &s->bank0);
++    memory_region_add_subregion(system_memory, SEARAY_BANK1, &s->bank1);
++    memory_region_init_ram(&s->imem, NULL, "msm8255.imem",
++                           SEARAY_IMEM_SIZE, &error_fatal);
++    memory_region_add_subregion(system_memory, SEARAY_IMEM, &s->imem);
++
++    s->logged_reads = g_hash_table_new(g_direct_hash, g_direct_equal);
++    s->logged_writes = g_hash_table_new(g_direct_hash, g_direct_equal);
++    memory_region_init_io(&s->mmio, OBJECT(s), &searay_mmio_ops, s,
++                          "msm8255.mmio-probe", SEARAY_MMIO_SIZE);
++    memory_region_add_subregion_overlap(system_memory, SEARAY_MMIO, &s->mmio, -1);
++
++    memory_region_init_io(&s->vic_mmio, OBJECT(s), &vic_ops, s,
++                          "msm8255.vic", 0x1000);
++    memory_region_add_subregion(system_memory, MSM7X30_VIC_PA, &s->vic_mmio);
++
++    gpt = qdev_new("qcom-gpt");
++    qdev_prop_set_bit(gpt, "msm7x30", true);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(gpt), &error_fatal);
++    sysbus_mmio_map(SYS_BUS_DEVICE(gpt), 0, MSM7X30_CSR_PA);
++    sysbus_connect_irq(SYS_BUS_DEVICE(gpt), 0, s->vic_inputs[1]);
++    sysbus_connect_irq(SYS_BUS_DEVICE(gpt), 1, s->vic_inputs[0]);
++    qemu_register_reset(searay_reset, s);
++}
++
++static void searay_finalize(Object *obj)
++{
++    SeaRayState *s = SEARAY_MACHINE(obj);
++
++    if (s->vic_inputs) {
++        qemu_unregister_reset(searay_reset, s);
++        qemu_free_irqs(s->vic_inputs, VIC_LINES);
++    }
++    g_clear_pointer(&s->logged_reads, g_hash_table_unref);
++    g_clear_pointer(&s->logged_writes, g_hash_table_unref);
++}
++
++static void searay_class_init(ObjectClass *oc, const void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++    static const char *const cpus[] = { ARM_CPU_TYPE_NAME("scorpion"), NULL };
++
++    mc->valid_cpu_types = cpus;
++    mc->desc = "Nokia Lumia 800 (Sea Ray, experimental Windows CE boot)";
++    mc->init = searay_init;
++    mc->default_cpu_type = ARM_CPU_TYPE_NAME("scorpion");
++    mc->max_cpus = 1;
++    mc->default_ram_size = 2 * SEARAY_BANK_SIZE;
++    mc->default_ram_id = "msm8255.ram";
++    mc->no_serial = true;
++    mc->no_parallel = true;
++    mc->no_floppy = true;
++    mc->no_cdrom = true;
++}
++
++static const TypeInfo searay_type = {
++    .name = TYPE_SEARAY_MACHINE,
++    .parent = TYPE_MACHINE,
++    .instance_size = sizeof(SeaRayState),
++    .instance_finalize = searay_finalize,
++    .class_init = searay_class_init,
++};
++
++static void searay_register_types(void)
++{
++    type_register_static(&searay_type);
++}
++
++type_init(searay_register_types)
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -1,5 +1,6 @@
+ arm_common_ss = ss.source_set()
+ arm_common_ss.add(when: 'CONFIG_ARM_VIRT', if_true: files('virt.c'))
++arm_common_ss.add(when: ['CONFIG_ARM_VIRT', 'CONFIG_TCG'], if_true: files('lumia800.c'))
+ arm_common_ss.add(when: 'CONFIG_ACPI', if_true: files('virt-acpi-build.c'))
+ arm_common_ss.add(when: 'CONFIG_DIGIC', if_true: files('digic_boards.c'))
+ arm_common_ss.add(when: 'CONFIG_EMCRAFT_SF2', if_true: files('msf2-som.c'))
+diff --git a/hw/timer/qcom-gpt.c b/hw/timer/qcom-gpt.c
+--- a/hw/timer/qcom-gpt.c
++++ b/hw/timer/qcom-gpt.c
+@@ -6,6 +6,7 @@
+ #include "qemu/osdep.h"
+ #include "hw/core/sysbus.h"
+ #include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
+ #include "migration/vmstate.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+@@ -26,11 +27,13 @@
+     uint32_t frequency;
+     int64_t epoch;
+     bool pending;
++    bool pulse;
+ } QcomGptChannel;
+ 
+ struct QcomGptState {
+     SysBusDevice parent_obj;
+     MemoryRegion mmio;
++    bool msm7x30;
+     QcomGptChannel channel[2];
+ };
+ 
+@@ -60,17 +63,27 @@
+ {
+     QcomGptChannel *c = opaque;
+ 
+-    c->pending = true;
+-    qemu_set_irq(c->irq, 1);
++    if (c->pulse) {
++        qemu_irq_pulse(c->irq);
++    } else {
++        c->pending = true;
++        qemu_set_irq(c->irq, 1);
++    }
+     if (c->enable & 2) {
+         c->count = 0;
+         c->epoch = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     }
++    if (c->pulse) {
++        qcom_gpt_rearm(c);
++    }
+ }
+ 
+ static QcomGptChannel *qcom_gpt_channel(QcomGptState *s, hwaddr *offset)
+ {
+-    if (*offset < 0x14) {
++    hwaddr gpt_base = s->msm7x30 ? 0x04 : 0;
++
++    if (*offset >= gpt_base && *offset < gpt_base + 0x14) {
++        *offset -= gpt_base;
+         return &s->channel[0];
+     }
+     if (*offset >= 0x24 && *offset < 0x38) {
+@@ -153,6 +166,8 @@
+         QcomGptChannel *c = &s->channel[i];
+ 
+         timer_del(c->timer);
++        c->pulse = s->msm7x30;
++        c->input_frequency = i ? (s->msm7x30 ? 12288000 : 27000000) : 32768;
+         c->count = c->enable = c->clock_ctl = 0;
+         c->frequency = c->input_frequency;
+         c->match = UINT32_MAX;
+@@ -224,10 +239,15 @@
+     }
+ }
+ 
++static const Property qcom_gpt_properties[] = {
++    DEFINE_PROP_BOOL("msm7x30", QcomGptState, msm7x30, false),
++};
++
+ static void qcom_gpt_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+ 
++    device_class_set_props(dc, qcom_gpt_properties);
+     dc->vmsd = &vmstate_qcom_gpt;
+     device_class_set_legacy_reset(dc, qcom_gpt_reset);
+ }
+diff --git a/target/arm/cpu.h b/target/arm/cpu.h
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -507,6 +507,7 @@
+         uint32_t c15_diagnostic; /* diagnostic register */
+         uint32_t c15_power_diagnostic;
+         uint32_t c15_power_control; /* power control */
++        uint32_t c15_scorpion_irq_vector; /* Scorpion VIC pending vector. */
+         uint64_t dbgbvr[16]; /* breakpoint value registers */
+         uint64_t dbgbcr[16]; /* breakpoint control registers */
+         uint64_t dbgwvr[16]; /* watchpoint value registers */
+diff --git a/target/arm/tcg/cpu32.c b/target/arm/tcg/cpu32.c
+--- a/target/arm/tcg/cpu32.c
++++ b/target/arm/tcg/cpu32.c
+@@ -284,6 +284,37 @@
+     cpu->reset_auxcr = 2;
+     cpu->isar.reset_pmcr_el0 = 0x41002000;
+     define_arm_cp_regs(cpu, cortexa8_cp_reginfo);
++}
++
++/* Cache lockdown is a write-only operation. TCG does not model cache lines. */
++static const ARMCPRegInfo scorpion_maintenance_regs[] = {
++    { .name = "SCORPION_IMPDEF", .cp = 15, .crn = 15,
++      .crm = CP_ANY, .opc1 = CP_ANY, .opc2 = CP_ANY, .access = PL1_RW,
++      .type = ARM_CP_CONST | ARM_CP_NO_RAW | ARM_CP_OVERRIDE },
++    { .name = "SCORPION_L2_LOCK", .cp = 15, .crn = 9, .crm = 0,
++      .opc1 = 0, .opc2 = 6, .access = PL1_W, .type = ARM_CP_NOP },
++    { .name = "SCORPION_VIC_VECTOR", .cp = 15, .crn = 15, .crm = 0,
++      .opc1 = 7, .opc2 = 3, .access = PL1_R, .type = ARM_CP_OVERRIDE,
++      .fieldoffset = offsetof(CPUARMState, cp15.c15_scorpion_irq_vector) },
++};
++
++static void scorpion_initfn(Object *obj)
++{
++    ARMCPU *cpu = ARM_CPU(obj);
++    ARMISARegisters *isar = &cpu->isar;
++
++    cortex_a8_initfn(obj);
++    unset_feature(&cpu->env, ARM_FEATURE_DUMMY_C15_REGS);
++    cpu->dtb_compatible = "qcom,scorpion";
++    cpu->midr = 0x510f02d0;
++    cpu->ctr = 0x8003c003;
++    cpu->reset_fpsid = 0x51400000;
++    cpu->isar.reset_pmcr_el0 = 0x51002000;
++    SET_IDREG(isar, CLIDR, 0x0a000023);
++    SET_IDREG_DEMUX(isar, CCSIDR_EL1, 0, 0xe01fe019);
++    SET_IDREG_DEMUX(isar, CCSIDR_EL1, 1, 0x201fe019);
++    SET_IDREG_DEMUX(isar, CCSIDR_EL1, 2, 0xf07fe039);
++    define_arm_cp_regs(cpu, scorpion_maintenance_regs);
+ }
+ 
+ static const ARMCPRegInfo cortexa9_cp_reginfo[] = {
+@@ -734,6 +765,7 @@
+     { .name = "arm11mpcore", .initfn = arm11mpcore_initfn },
+     { .name = "cortex-a7",   .initfn = cortex_a7_initfn },
+     { .name = "cortex-a8",   .initfn = cortex_a8_initfn },
++    { .name = "scorpion",    .initfn = scorpion_initfn },
+     { .name = "cortex-a9",   .initfn = cortex_a9_initfn },
+     { .name = "cortex-a15",  .initfn = cortex_a15_initfn },
+     { .name = "cortex-r5",   .initfn = cortex_r5_initfn },
