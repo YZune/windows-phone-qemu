@@ -1,0 +1,985 @@
+diff --git a/hw/display/qcom-adreno-a2xx.c b/hw/display/qcom-adreno-a2xx.c
+index 634ccbd..fdfe918 100644
+--- a/hw/display/qcom-adreno-a2xx.c
++++ b/hw/display/qcom-adreno-a2xx.c
+@@ -900,12 +900,12 @@ static bool a2xx_resolve(QcomA2xxDrawContext *context, unsigned pitch,
+     return true;
+ }
+ 
+-#ifdef CONFIG_DARWIN
+ /* Lower the executed straight-line operations, ignoring stale instructions
+- * beyond EXEC_END. Any additional operation keeps the entire primitive on CPU.
+- * The two accepted programs sample r0.xy and either export the sample or
+- * multiply it by the interpolated r0.zzzw tint before exporting it. */
+-static bool a2xx_metal_program(const QcomA2xxDrawContext *c, unsigned *slot, bool *tint)
++ * beyond EXEC_END. Any additional operation keeps the entire primitive on the
++ * reference interpreter. The two accepted programs sample r0.xy and either
++ * export the sample or multiply it by the interpolated r0.zzzw tint. */
++static bool a2xx_fast_tex_program(const QcomA2xxDrawContext *c, unsigned *slot,
++                                  bool *tint)
+ {
+     const uint32_t *prog = c->shader[1];
+     unsigned words = c->shader_words[1], stage = 0, sampled_reg = 0;
+@@ -965,11 +965,10 @@ static bool a2xx_edge_inside(const A2xxCoverageEdge *e, double x, double y)
+     return value > 0 || (value == 0 && e->inclusive);
+ }
+ 
+-/* Apple GPUs have no FP64 shader arithmetic. Intersect each row with the CPU
+- * interpreter's three exact half-plane tests so both paths own the same pixels
+- * at a shared edge. The fragment work inside the span runs in parallel. */
+-static uint32_t a2xx_metal_span(const A2xxCoverageEdge edges[3], int left, int right, int y,
+-                                float sample)
++/* Intersect each row with the three exact FP64 half-plane tests so fast paths
++ * own the exact same pixels at a shared edge as the reference interpreter. */
++static uint32_t a2xx_row_span(const A2xxCoverageEdge edges[3], int left, int right,
++                              int y, float sample)
+ {
+     int lo = left, hi = right;
+     for (unsigned i = 0; i < 3 && lo < hi; i++) {
+@@ -1000,6 +999,442 @@ static uint32_t a2xx_metal_span(const A2xxCoverageEdge edges[3], int left, int r
+     return (lo - left) | ((uint32_t)(hi - left) << 16);
+ }
+ 
++static inline uint32_t a2xx_pack_color(const float c[4], unsigned swap)
++{
++    unsigned r = (unsigned)(CLAMP(c[0], 0.0f, 1.0f) * 255.0f + 0.5f);
++    unsigned g = (unsigned)(CLAMP(c[1], 0.0f, 1.0f) * 255.0f + 0.5f);
++    unsigned b = (unsigned)(CLAMP(c[2], 0.0f, 1.0f) * 255.0f + 0.5f);
++    unsigned a = (unsigned)(CLAMP(c[3], 0.0f, 1.0f) * 255.0f + 0.5f);
++
++    if (swap == 1) {
++        return b | (g << 8) | (r << 16) | (a << 24);
++    }
++    return r | (g << 8) | (b << 16) | (a << 24);
++}
++
++static inline uint32_t a2xx_blend_and_pack(const float src_in[4],
++                                           uint32_t dst_packed,
++                                           bool blending, uint32_t blend,
++                                           unsigned swap)
++{
++    float out[4];
++
++    if (!blending) {
++        return a2xx_pack_color(src_in, swap);
++    }
++    float dst[4];
++    if (swap == 1) {
++        dst[0] = ((dst_packed >> 16) & 255) / 255.0f;
++        dst[1] = ((dst_packed >> 8) & 255) / 255.0f;
++        dst[2] = (dst_packed & 255) / 255.0f;
++        dst[3] = ((dst_packed >> 24) & 255) / 255.0f;
++    } else {
++        dst[0] = (dst_packed & 255) / 255.0f;
++        dst[1] = ((dst_packed >> 8) & 255) / 255.0f;
++        dst[2] = ((dst_packed >> 16) & 255) / 255.0f;
++        dst[3] = ((dst_packed >> 24) & 255) / 255.0f;
++    }
++    if (blend == 0x07010701U) {
++        /* Premultiplied alpha: SRC=ONE, DST=INV_SRC_ALPHA. */
++        float inv_a = 1.0f - src_in[3];
++        out[0] = src_in[0] + dst[0] * inv_a;
++        out[1] = src_in[1] + dst[1] * inv_a;
++        out[2] = src_in[2] + dst[2] * inv_a;
++        out[3] = src_in[3] + dst[3] * inv_a;
++    } else if (blend == 0x07010706U) {
++        /* Standard alpha RGB + premultiplied alpha A. */
++        float sa = src_in[3];
++        float inv_a = 1.0f - sa;
++        out[0] = src_in[0] * sa + dst[0] * inv_a;
++        out[1] = src_in[1] * sa + dst[1] * inv_a;
++        out[2] = src_in[2] * sa + dst[2] * inv_a;
++        out[3] = sa + dst[3] * inv_a;
++    } else if (blend == 0x07060706U) {
++        float sa = src_in[3];
++        float inv_a = 1.0f - sa;
++        out[0] = src_in[0] * sa + dst[0] * inv_a;
++        out[1] = src_in[1] * sa + dst[1] * inv_a;
++        out[2] = src_in[2] * sa + dst[2] * inv_a;
++        out[3] = sa * sa + dst[3] * inv_a;
++    } else {
++        for (unsigned i = 0; i < 4; i++) {
++            unsigned factors = blend >> (i == 3 ? 16 : 0);
++            out[i] = src_in[i] * a2xx_blend_factor(factors & 31, i, src_in, dst) +
++                     dst[i] * a2xx_blend_factor((factors >> 8) & 31, i, src_in, dst);
++        }
++    }
++    return a2xx_pack_color(out, swap);
++}
++
++static inline bool a2xx_fast_read_texel(QcomA2xxDrawContext *c,
++                                        uint32_t tex_base, unsigned pitch,
++                                        bool tiled, unsigned format,
++                                        unsigned endian, unsigned swizzle,
++                                        int px, int py,
++                                        unsigned tw, unsigned th,
++                                        unsigned clamp_x, unsigned clamp_y,
++                                        uint32_t *cached_page,
++                                        const uint8_t **cached_ptr,
++                                        float out[4])
++{
++    unsigned x = a2xx_texture_axis(px, tw, clamp_x);
++    unsigned y = a2xx_texture_axis(py, th, clamp_y);
++    unsigned bpp = (format == 2) ? 1 : 4;
++    uint64_t addr = (uint64_t)tex_base + (tiled ?
++        a2xx_tiled_offset(x, y, pitch, bpp) :
++        (uint64_t)(y * pitch + x) * bpp);
++    uint32_t aligned, page, word;
++    float comp[4];
++
++    if (unlikely(addr > UINT32_MAX)) {
++        return a2xx_fail(c, "texture RAM translation", addr);
++    }
++    aligned = (uint32_t)addr & ~3U;
++    page = aligned & ~4095U;
++    if (unlikely(page != *cached_page)) {
++        const uint8_t *ptr = c->read_page(c->opaque, page);
++        if (unlikely(!ptr)) {
++            if (!c->read_word(c->opaque, aligned, &word)) {
++                return a2xx_fail(c, "texture RAM translation", addr);
++            }
++            goto decode;
++        }
++        *cached_page = page;
++        *cached_ptr = ptr;
++    }
++    word = ldl_le_p(*cached_ptr + (aligned & 4095U));
++
++decode:
++    if (endian) {
++        word = a2xx_endian(word, endian);
++    }
++    if (format == 2) {
++        comp[0] = ((word >> ((addr & 3) * 8)) & 255) / 255.0f;
++        comp[1] = 0.0f;
++        comp[2] = 0.0f;
++        comp[3] = 1.0f;
++    } else {
++        comp[0] = (word & 255) / 255.0f;
++        comp[1] = ((word >> 8) & 255) / 255.0f;
++        comp[2] = ((word >> 16) & 255) / 255.0f;
++        comp[3] = ((word >> 24) & 255) / 255.0f;
++    }
++    for (unsigned i = 0; i < 4; i++) {
++        unsigned sel = (swizzle >> (i * 3)) & 7;
++        out[i] = sel < 4 ? comp[sel] : (float)(sel == 5);
++    }
++    return true;
++}
++
++/*
++ * Fast CPU path for GMEM primitives whose exported vertex parameters are
++ * constant across all three vertices (e.g. GMEM clears and solid-color tiles).
++ * Returns: 1 = rendered, 0 = shader/state failed, -1 = not applicable.
++ */
++static int a2xx_try_fast_solid_cpu(QcomA2xxDrawContext *c,
++                                   A2xxInvocation vertex[3],
++                                   uint16_t parameters,
++                                   const A2xxCoverageEdge edges[3],
++                                   bool rectangle, int left, int top,
++                                   int right, int bottom, unsigned pitch,
++                                   float sample_offset, bool blending)
++{
++    const uint32_t *regs = c->registers;
++    uint32_t color = regs[A2XX_COLOR_INFO];
++    uint32_t base = color & 0xfffff000U;
++    unsigned swap = (color >> 9) & 3;
++    uint32_t blend = regs[A2XX_BLEND_CONTROL];
++    uint64_t limit = base + ((uint64_t)(bottom - 1) * pitch + right) * 4;
++    unsigned width = right - left;
++    unsigned height = bottom - top;
++    uint16_t rem = parameters;
++    g_autofree uint32_t *spans = NULL;
++    uint32_t stack_spans[800];
++    uint32_t *row_spans = height <= ARRAY_SIZE(stack_spans) ? stack_spans :
++                          (spans = g_new(uint32_t, height));
++    bool any_covered = false;
++    A2xxInvocation pixel = {0};
++
++    if (swap > 1 || limit > c->gmem_bytes ||
++        (rectangle && regs[A2XX_VIEWPORT_CONTROL] == 0x43f)) {
++        return -1;
++    }
++    while (rem) {
++        unsigned p = ctz32(rem);
++        rem &= rem - 1;
++        for (unsigned i = 0; i < 4; i++) {
++            float v0 = vertex[0].exported[p][i];
++            if (!isfinite(v0) ||
++                v0 != vertex[1].exported[p][i] ||
++                v0 != vertex[2].exported[p][i]) {
++                return -1;
++            }
++            pixel.temporary[p][i] = v0;
++        }
++    }
++    for (unsigned y = 0; y < height; y++) {
++        uint32_t span = rectangle ? (width << 16) :
++            a2xx_row_span(edges, left, right, top + y, sample_offset);
++        row_spans[y] = span;
++        if ((span & 0xffff) < (span >> 16)) {
++            any_covered = true;
++        }
++    }
++    if (!any_covered) {
++        return 1;
++    }
++    if (!a2xx_shader(c, 1, &pixel)) {
++        return 0;
++    }
++    if (pixel.export_mask[0] != 15) {
++        a2xx_fail(c, "pixel color missing", pixel.export_mask[0]);
++        return 0;
++    }
++    uint32_t *gmem_base = c->gmem + base / 4 + top * pitch + left;
++    if (!blending) {
++        uint32_t packed = a2xx_pack_color(pixel.exported[0], swap);
++        for (unsigned y = 0; y < height; y++) {
++            unsigned lo = row_spans[y] & 0xffff;
++            unsigned hi = row_spans[y] >> 16;
++            uint32_t *dst = gmem_base + y * pitch;
++            for (unsigned x = lo; x < hi; x++) {
++                dst[x] = packed;
++            }
++        }
++    } else {
++        for (unsigned y = 0; y < height; y++) {
++            unsigned lo = row_spans[y] & 0xffff;
++            unsigned hi = row_spans[y] >> 16;
++            uint32_t *dst = gmem_base + y * pitch;
++            for (unsigned x = lo; x < hi; x++) {
++                dst[x] = a2xx_blend_and_pack(pixel.exported[0], dst[x],
++                                             true, blend, swap);
++            }
++        }
++    }
++    return 1;
++}
++
++/*
++ * Fast CPU path for GMEM textured / tinted-textured quads and triangles.
++ * Preserves atomic fault semantics by staging pixels before committing to GMEM.
++ * Returns: 1 = rendered, 0 = faulted, -1 = fall back to interpreter.
++ */
++static int a2xx_try_fast_textured_cpu(QcomA2xxDrawContext *c,
++                                      A2xxInvocation vertex[3],
++                                      const float reciprocal_w[3],
++                                      const float basis[2][2],
++                                      float determinant,
++                                      const A2xxCoverageEdge edges[3],
++                                      bool rectangle, int left, int top,
++                                      int right, int bottom, unsigned pitch,
++                                      float sample_offset, bool blending)
++{
++    unsigned slot = 0;
++    bool tint = false;
++    const uint32_t *regs = c->registers;
++    uint32_t color = regs[A2XX_COLOR_INFO], base = color & 0xfffff000U;
++    unsigned swap = (color >> 9) & 3;
++    uint32_t blend = regs[A2XX_BLEND_CONTROL];
++    uint64_t limit = base + ((uint64_t)(bottom - 1) * pitch + right) * 4;
++    unsigned width = right - left;
++    unsigned height = bottom - top;
++    size_t n_pixels = (size_t)width * height;
++
++    if (!c->read_page || swap > 1 || limit > c->gmem_bytes ||
++        !a2xx_fast_tex_program(c, &slot, &tint)) {
++        return -1;
++    }
++    const uint32_t *tex = regs + A2XX_FETCH_CONSTANTS + slot * 6;
++    unsigned tw = (tex[2] & 8191) + 1;
++    unsigned th = ((tex[2] >> 13) & 8191) + 1;
++    unsigned tpitch = ((tex[0] >> 22) & 511) * 32;
++    bool tiled = (tex[0] >> 31) != 0;
++    unsigned endian = (tex[1] >> 6) & 3;
++    unsigned format = tex[1] & 63;
++    unsigned swizzle = (tex[3] >> 1) & 0xfff;
++    unsigned clamp_x = (tex[0] >> 10) & 7;
++    unsigned clamp_y = (tex[0] >> 13) & 7;
++    unsigned bilinear = (tex[3] >> 21) & 3;
++    bool perspective = regs[A2XX_VIEWPORT_CONTROL] == 0x43f;
++    uint32_t tex_base = tex[1] & 0xfffff000U;
++
++    if ((tex[0] & 0x3ff) != 2 || (format != 6 && format != 2) ||
++        (tex[3] & 0x7e000) || (tex[5] & 0x600) != 0x200 ||
++        !tpitch || tw > tpitch || tpitch > A2XX_MAX_DIMENSION ||
++        th > A2XX_MAX_DIMENSION || bilinear > 1 ||
++        bilinear != ((tex[3] >> 19) & 3) ||
++        (clamp_x != 0 && clamp_x != 2) || (clamp_y != 0 && clamp_y != 2)) {
++        return -1;
++    }
++    for (unsigned i = 0; i < 4; i++) {
++        if (((swizzle >> (3 * i)) & 7) == 6) {
++            return -1;
++        }
++    }
++    if (c->upload_endian_workaround && format == 6 && endian == 1) {
++        endian = 0;
++    }
++
++    uint32_t stack_spans[800];
++    g_autofree uint32_t *heap_spans = NULL;
++    uint32_t *row_spans = height <= ARRAY_SIZE(stack_spans) ? stack_spans :
++                          (heap_spans = g_new(uint32_t, height));
++    bool any_covered = false;
++    for (unsigned y = 0; y < height; y++) {
++        uint32_t span = rectangle ? (width << 16) :
++            a2xx_row_span(edges, left, right, top + y, sample_offset);
++        row_spans[y] = span;
++        if ((span & 0xffff) < (span >> 16)) {
++            any_covered = true;
++        }
++    }
++    if (!any_covered) {
++        return 1;
++    }
++
++    uint32_t stack_buf[4096];
++    g_autofree uint32_t *heap_buf = NULL;
++    uint32_t *out_buf = n_pixels <= ARRAY_SIZE(stack_buf) ? stack_buf :
++                        (heap_buf = g_new(uint32_t, n_pixels));
++    const float x0 = vertex[0].exported[A2XX_POSITION_EXPORT][0];
++    const float y0 = vertex[0].exported[A2XX_POSITION_EXPORT][1];
++    const float *v0 = vertex[0].exported[0];
++    const float dv1[4] = {
++        vertex[1].exported[0][0] - v0[0], vertex[1].exported[0][1] - v0[1],
++        vertex[1].exported[0][2] - v0[2], vertex[1].exported[0][3] - v0[3],
++    };
++    const float dv2[4] = {
++        vertex[2].exported[0][0] - v0[0], vertex[2].exported[0][1] - v0[1],
++        vertex[2].exported[0][2] - v0[2], vertex[2].exported[0][3] - v0[3],
++    };
++    const float inv_det = 1.0f / determinant;
++    const float du_dx = basis[1][1] * inv_det;
++    const float du_dy = -basis[1][0] * inv_det;
++    const float dv_dx = -basis[0][1] * inv_det;
++    const float dv_dy = basis[0][0] * inv_det;
++    const float tw_f = (float)tw;
++    const float th_f = (float)th;
++    uint32_t cached_page = UINT32_MAX;
++    const uint8_t *cached_ptr = NULL;
++    uint32_t *gmem_base = c->gmem + base / 4 + top * pitch + left;
++
++    for (unsigned y = 0; y < height; y++) {
++        unsigned lo = row_spans[y] & 0xffff;
++        unsigned hi = row_spans[y] >> 16;
++        if (lo >= hi) {
++            continue;
++        }
++        float dy = (float)(top + (int)y) + sample_offset - y0;
++        float u_row = dy * du_dy;
++        float v_row = dy * dv_dy;
++        uint32_t *dst_gmem = gmem_base + y * pitch;
++        uint32_t *dst_out = out_buf + y * width;
++
++        for (unsigned x = lo; x < hi; x++) {
++            float dx = (float)(left + (int)x) + sample_offset - x0;
++            float u = dx * du_dx + u_row;
++            float v = dx * dv_dx + v_row;
++            if (perspective) {
++                float den = (1.0f - u - v) * reciprocal_w[0] +
++                            u * reciprocal_w[1] + v * reciprocal_w[2];
++                u = u * reciprocal_w[1] / den;
++                v = v * reciprocal_w[2] / den;
++            }
++            float coord_x = (v0[0] + u * dv1[0] + v * dv2[0]) * tw_f;
++            float coord_y = (v0[1] + u * dv1[1] + v * dv2[1]) * th_f;
++            if (unlikely(!isfinite(coord_x) || !isfinite(coord_y))) {
++                a2xx_fail(c, "texture coordinate", 0);
++                return 0;
++            }
++            if (clamp_x == 0) {
++                coord_x = fmodf(coord_x, tw_f);
++                if (coord_x < 0.0f) {
++                    coord_x += tw_f;
++                }
++            } else {
++                coord_x = CLAMP(coord_x, 0.0f, tw_f);
++            }
++            if (clamp_y == 0) {
++                coord_y = fmodf(coord_y, th_f);
++                if (coord_y < 0.0f) {
++                    coord_y += th_f;
++                }
++            } else {
++                coord_y = CLAMP(coord_y, 0.0f, th_f);
++            }
++
++            float src[4];
++            if (bilinear) {
++                float cx = coord_x - 0.5f;
++                float cy = coord_y - 0.5f;
++                int ox = a2xx_texture_floor(cx);
++                int oy = a2xx_texture_floor(cy);
++                float fx = cx - ox;
++                float fy = cy - oy;
++                float t00[4], t10[4], t01[4], t11[4];
++
++                if (unlikely(
++                    !a2xx_fast_read_texel(c, tex_base, tpitch, tiled, format, endian,
++                                          swizzle, ox, oy, tw, th, clamp_x, clamp_y,
++                                          &cached_page, &cached_ptr, t00) ||
++                    !a2xx_fast_read_texel(c, tex_base, tpitch, tiled, format, endian,
++                                          swizzle, ox + 1, oy, tw, th, clamp_x, clamp_y,
++                                          &cached_page, &cached_ptr, t10) ||
++                    !a2xx_fast_read_texel(c, tex_base, tpitch, tiled, format, endian,
++                                          swizzle, ox, oy + 1, tw, th, clamp_x, clamp_y,
++                                          &cached_page, &cached_ptr, t01) ||
++                    !a2xx_fast_read_texel(c, tex_base, tpitch, tiled, format, endian,
++                                          swizzle, ox + 1, oy + 1, tw, th, clamp_x, clamp_y,
++                                          &cached_page, &cached_ptr, t11))) {
++                    return 0;
++                }
++                float w00 = (1.0f - fx) * (1.0f - fy);
++                float w10 = fx * (1.0f - fy);
++                float w01 = (1.0f - fx) * fy;
++                float w11 = fx * fy;
++                for (unsigned i = 0; i < 4; i++) {
++                    src[i] = t00[i] * w00 + t10[i] * w10 +
++                             t01[i] * w01 + t11[i] * w11;
++                }
++            } else {
++                int ox = a2xx_texture_floor(coord_x);
++                int oy = a2xx_texture_floor(coord_y);
++                if (unlikely(!a2xx_fast_read_texel(c, tex_base, tpitch, tiled, format,
++                                                   endian, swizzle, ox, oy, tw, th,
++                                                   clamp_x, clamp_y,
++                                                   &cached_page, &cached_ptr, src))) {
++                    return 0;
++                }
++            }
++            if (tint) {
++                float tz = v0[2] + u * dv1[2] + v * dv2[2];
++                float tw_attr = v0[3] + u * dv1[3] + v * dv2[3];
++                if (unlikely(!isfinite(tz) || !isfinite(tw_attr))) {
++                    a2xx_fail(c, "nonfinite ALU result", 1);
++                    return 0;
++                }
++                src[0] *= tz;
++                src[1] *= tz;
++                src[2] *= tz;
++                src[3] *= tw_attr;
++            }
++            dst_out[x] = a2xx_blend_and_pack(src, blending ? dst_gmem[x] : 0,
++                                             blending, blend, swap);
++        }
++    }
++    for (unsigned y = 0; y < height; y++) {
++        unsigned lo = row_spans[y] & 0xffff;
++        unsigned hi = row_spans[y] >> 16;
++        if (lo < hi) {
++            memcpy(gmem_base + y * pitch + lo, out_buf + y * width + lo,
++                   (hi - lo) * sizeof(uint32_t));
++        }
++    }
++    return 1;
++}
++
++#ifdef CONFIG_DARWIN
+ static const uint32_t *a2xx_try_metal(QcomA2xxDrawContext *c, A2xxInvocation vertex[3],
+                                       const float reciprocal_w[3], const float basis[2][2],
+                                       float determinant, const A2xxCoverageEdge edges[3],
+@@ -1012,8 +1447,10 @@ static const uint32_t *a2xx_try_metal(QcomA2xxDrawContext *c, A2xxInvocation ver
+     const uint32_t *regs = c->registers;
+     uint32_t color = regs[A2XX_COLOR_INFO], base = color & 0xfffff000u;
+     uint64_t limit = base + ((uint64_t)(bottom - 1) * pitch + right) * 4;
+-    if ((right - left) * (bottom - top) < 2048 || limit > c->gmem_bytes ||
+-        ((color >> 9) & 3) > 1 || !a2xx_metal_program(c, &slot, &tint)) {
++    size_t pixels = (size_t)(right - left) * (bottom - top);
++    size_t min_pixels = c->metal_verify ? 2048 : 32768;
++    if (pixels < min_pixels || limit > c->gmem_bytes ||
++        ((color >> 9) & 3) > 1 || !a2xx_fast_tex_program(c, &slot, &tint)) {
+         return NULL;
+     }
+     const uint32_t *tex = regs + A2XX_FETCH_CONSTANTS + slot * 6;
+@@ -1060,6 +1497,9 @@ static const uint32_t *a2xx_try_metal(QcomA2xxDrawContext *c, A2xxInvocation ver
+     size_t texels = p.tiled ? ROUND_UP(p.texture_height, 32) * p.texture_pitch
+                             : (p.texture_height - 1) * p.texture_pitch + p.texture_width;
+     p.texture_bytes = ROUND_UP(texels * (p.format == 2 ? 1 : 4), 4);
++    if (!c->metal_verify && p.texture_bytes > pixels * 16) {
++        return NULL;
++    }
+     memcpy(p.basis, basis, sizeof(p.basis));
+     memcpy(p.reciprocal_w, reciprocal_w, sizeof(p.reciprocal_w));
+     for (unsigned i = 0; i < 3; i++) {
+@@ -1068,7 +1508,7 @@ static const uint32_t *a2xx_try_metal(QcomA2xxDrawContext *c, A2xxInvocation ver
+     g_autofree uint32_t *spans = g_new(uint32_t, p.height);
+     for (unsigned y = 0; y < p.height; y++) {
+         spans[y] = rectangle ? p.width << 16
+-                             : a2xx_metal_span(edges, left, right, top + y, sample_offset);
++                             : a2xx_row_span(edges, left, right, top + y, sample_offset);
+     }
+     uint32_t *target = c->gmem + base / 4 + top * pitch + left;
+     return qcom_a2xx_metal_render(c, &p, tex[1] & 0xfffff000u, spans, target, pitch,
+@@ -1291,6 +1731,26 @@ static bool a2xx_primitive(QcomA2xxDrawContext *context,
+             parameters |= 1U << parameter;
+         }
+     }
++    if (gmem && context->fast_fragments &&
++#ifdef CONFIG_DARWIN
++        !metal_output &&
++#endif
++        !trace_event_get_state_backends(TRACE_QCOM_MDP4_PROBE_TEXEL) &&
++        !trace_event_get_state_backends(TRACE_QCOM_MDP4_PROBE_PRIMITIVE)) {
++        int fast = a2xx_try_fast_solid_cpu(context, vertex, parameters, edges,
++                                           rectangle, left, top, right, bottom,
++                                           pitch, sample_offset, blending);
++        if (fast >= 0) {
++            return fast > 0;
++        }
++        fast = a2xx_try_fast_textured_cpu(context, vertex, reciprocal_w, basis,
++                                          determinant, edges, rectangle, left,
++                                          top, right, bottom, pitch,
++                                          sample_offset, blending);
++        if (fast >= 0) {
++            return fast > 0;
++        }
++    }
+     parameter_inputs = context->fast_fragments ? parameters : UINT16_MAX;
+     pending = g_new(A2xxPendingPixel, (right - left) * (bottom - top));
+     for (int y = top; y < bottom; y++) {
+diff --git a/hw/display/qcom-mdp4-probe.c b/hw/display/qcom-mdp4-probe.c
+index bb526f9..75f1fe3 100644
+--- a/hw/display/qcom-mdp4-probe.c
++++ b/hw/display/qcom-mdp4-probe.c
+@@ -62,7 +62,8 @@ typedef struct QcomProbeCommandStream {
+  * Descriptors themselves are always reloaded: guest page-table writes must
+  * remain visible without inventing a new, persistent GPU TLB contract. */
+ #define QCOM_DRAW_PAGE_SIZE 4096
+-#define QCOM_DRAW_CACHE_PAGES 128
++#define QCOM_DRAW_CACHE_PAGES 512
++#define QCOM_DRAW_VTLB_ENTRIES 512
+ typedef struct QcomProbeRamPage {
+     MemoryRegionCache mapping;
+     hwaddr address;
+@@ -70,8 +71,20 @@ typedef struct QcomProbeRamPage {
+     unsigned dirty_end;
+ } QcomProbeRamPage;
+ 
++typedef struct QcomProbeVtlbEntry {
++    uint32_t vpage;
++    hwaddr paddr;
++    uint16_t page_slot;
++    bool valid;
++} QcomProbeVtlbEntry;
++
+ typedef struct QcomProbeDrawCache {
+     QcomProbeRamPage pages[QCOM_DRAW_CACHE_PAGES];
++    QcomProbeVtlbEntry vtlb[QCOM_DRAW_VTLB_ENTRIES];
++    uint16_t used_pages[QCOM_DRAW_CACHE_PAGES];
++    uint16_t used_vtlb[QCOM_DRAW_VTLB_ENTRIES];
++    unsigned used_page_count;
++    unsigned used_vtlb_count;
+ } QcomProbeDrawCache;
+ 
+ struct QcomMdp4ProbeState {
+@@ -91,6 +104,7 @@ struct QcomMdp4ProbeState {
+ #endif
+     bool damage_scanout;
+     QcomProbeDrawCache *draw_cache;
++    QcomProbeDrawCache *draw_cache_buf;
+     bool boot_lcdc;
+     uint32_t boot_width;
+     uint32_t boot_height;
+@@ -260,9 +274,14 @@ static void qcom_probe_ram_page_clear(QcomProbeRamPage *page)
+ 
+ static void qcom_probe_draw_cache_clear(QcomProbeDrawCache *cache)
+ {
+-    for (unsigned index = 0; index < QCOM_DRAW_CACHE_PAGES; index++) {
+-        qcom_probe_ram_page_clear(&cache->pages[index]);
++    for (unsigned index = 0; index < cache->used_page_count; index++) {
++        qcom_probe_ram_page_clear(&cache->pages[cache->used_pages[index]]);
++    }
++    cache->used_page_count = 0;
++    for (unsigned index = 0; index < cache->used_vtlb_count; index++) {
++        cache->vtlb[cache->used_vtlb[index]].valid = false;
+     }
++    cache->used_vtlb_count = 0;
+ }
+ 
+ static QcomProbeRamPage *qcom_probe_draw_page(QcomMdp4ProbeState *s,
+@@ -271,6 +290,7 @@ static QcomProbeRamPage *qcom_probe_draw_page(QcomMdp4ProbeState *s,
+     hwaddr base = address & ~(hwaddr)(QCOM_DRAW_PAGE_SIZE - 1);
+     QcomProbeRamPage *page;
+     unsigned slot;
++    bool was_empty;
+     int64_t length;
+ 
+     if (!s->draw_cache) {
+@@ -278,12 +298,13 @@ static QcomProbeRamPage *qcom_probe_draw_page(QcomMdp4ProbeState *s,
+     }
+     /* Mix high address bits so a texture and render target at the same
+      * offset in different GPU allocations do not always evict each other. */
+-    slot = ((base >> 12) ^ (base >> 20)) & (QCOM_DRAW_CACHE_PAGES - 1);
++    slot = ((base >> 12) ^ (base >> 21)) & (QCOM_DRAW_CACHE_PAGES - 1);
+     page = &s->draw_cache->pages[slot];
+     if (page->mapping.mrs.mr && page->address == base &&
+         (!write || page->mapping.is_write)) {
+         return page;
+     }
++    was_empty = (page->mapping.mrs.mr == NULL);
+     qcom_probe_ram_page_clear(page);
+     length = address_space_cache_init(&page->mapping, &address_space_memory,
+                                       base, QCOM_DRAW_PAGE_SIZE, write);
+@@ -295,6 +316,9 @@ static QcomProbeRamPage *qcom_probe_draw_page(QcomMdp4ProbeState *s,
+         qcom_probe_ram_page_clear(page);
+         return NULL;
+     }
++    if (was_empty) {
++        s->draw_cache->used_pages[s->draw_cache->used_page_count++] = slot;
++    }
+     page->address = base;
+     return page;
+ }
+@@ -392,29 +416,73 @@ static void qcom_probe_update_mdp_irq(QcomMdp4ProbeState *s)
+                  (regs[MDP_INTR_ENABLE / 4] & regs[MDP_INTR_STATUS / 4]) != 0);
+ }
+ 
+-static bool qcom_probe_display_read(QcomMdp4ProbeState *s, uint32_t address,
++typedef struct QcomProbeDisplayPageCache {
++    MemoryRegionCache mapping;
++    uint32_t vpage;
++    bool valid;
++} QcomProbeDisplayPageCache;
++
++static void qcom_probe_display_page_clear(QcomProbeDisplayPageCache *cache)
++{
++    if (cache->valid) {
++        address_space_cache_destroy(&cache->mapping);
++        cache->valid = false;
++    }
++}
++
++static bool qcom_probe_display_read(QcomMdp4ProbeState *s,
++                                    QcomProbeDisplayPageCache *cache,
++                                    uint32_t address,
+                                     uint8_t *data, size_t length)
+ {
+-    /* Translate once per page and copy RAM in chunks. Per-pixel page walks
+-     * would dominate host CPU time even for the original 480x800 panel. */
++    /* Translate once per page and copy RAM in chunks. Reuse the current
++     * 4 KiB page mapping across consecutive scanout rows in one frame. */
+     while (length) {
+-        hwaddr physical;
+-        size_t chunk = MIN(length, 4096 - (address & 4095));
+-        MemoryRegionSection section;
+-        bool valid;
+-
+-        if (!qcom_probe_iommu_address(s, MDP_SMMU_BANK, address, &physical)) {
+-            return false;
+-        }
+-        section = memory_region_find(get_system_memory(), physical, chunk);
+-        valid = section.mr && memory_region_is_ram(section.mr) &&
+-                int128_ge(section.size, int128_make64(chunk));
+-        if (section.mr) {
+-            memory_region_unref(section.mr);
++        uint32_t vpage = address & ~4095U;
++        unsigned offset = address & 4095U;
++        size_t chunk = MIN(length, 4096 - offset);
++
++        if (cache->valid && cache->vpage == vpage) {
++            memcpy(data, (const uint8_t *)cache->mapping.ptr + offset, chunk);
++            address += chunk;
++            data += chunk;
++            length -= chunk;
++            continue;
+         }
+-        if (!valid || address_space_read(&address_space_memory, physical,
+-                MEMTXATTRS_UNSPECIFIED, data, chunk) != MEMTX_OK) {
+-            return false;
++        qcom_probe_display_page_clear(cache);
++        {
++            hwaddr physical;
++            int64_t mapped;
++
++            if (!qcom_probe_iommu_address(s, MDP_SMMU_BANK, vpage, &physical)) {
++                return false;
++            }
++            mapped = address_space_cache_init(&cache->mapping,
++                                              &address_space_memory,
++                                              physical, 4096, false);
++            if (mapped == 4096 && cache->mapping.ptr &&
++                memory_region_is_ram(cache->mapping.mrs.mr)) {
++                cache->vpage = vpage;
++                cache->valid = true;
++                memcpy(data, (const uint8_t *)cache->mapping.ptr + offset, chunk);
++            } else {
++                MemoryRegionSection section;
++                bool valid;
++
++                address_space_cache_destroy(&cache->mapping);
++                section = memory_region_find(get_system_memory(),
++                                             physical + offset, chunk);
++                valid = section.mr && memory_region_is_ram(section.mr) &&
++                        int128_ge(section.size, int128_make64(chunk));
++                if (section.mr) {
++                    memory_region_unref(section.mr);
++                }
++                if (!valid || address_space_read(&address_space_memory,
++                        physical + offset, MEMTXATTRS_UNSPECIFIED,
++                        data, chunk) != MEMTX_OK) {
++                    return false;
++                }
++            }
+         }
+         address += chunk;
+         data += chunk;
+@@ -466,6 +534,8 @@ static bool qcom_probe_display_update(void *opaque)
+     DisplaySurface *surface;
+     g_autofree uint8_t *row = NULL;
+     g_autofree uint32_t *converted = NULL;
++    QcomProbeDisplayPageCache page_cache = {0};
++    bool fast_bgrx, fast_rgbx;
+ 
+     if (!(regs[MDP_LCDC_ENABLE / 4] & 1) ||
+         (vig ? (regs[MDP_MIXER_CONFIG / 4] & 0xf) != MDP_VIG1_MIXER0_BASE :
+@@ -511,6 +581,14 @@ static bool qcom_probe_display_update(void *opaque)
+             }
+         }
+     }
++    fast_bgrx = !solid && !(scale & MDP_SCALE_X_ENABLE) &&
++                component_mask[0] == 255 && component_mask[1] == 255 &&
++                component_mask[2] == 255 && component_shift[2] == 16 &&
++                component_shift[0] == 8 && component_shift[1] == 0;
++    fast_rgbx = !solid && !(scale & MDP_SCALE_X_ENABLE) &&
++                component_mask[0] == 255 && component_mask[1] == 255 &&
++                component_mask[2] == 255 && component_shift[2] == 0 &&
++                component_shift[0] == 8 && component_shift[1] == 16;
+     row = g_malloc(source_width * 4);
+     converted = g_new(uint32_t, width);
+     surface = qemu_console_surface(s->console);
+@@ -530,32 +608,46 @@ static bool qcom_probe_display_update(void *opaque)
+             MIN((uint64_t)y * s->scanout[0x60 / 4] >> MDP_SCALE_PHASE_BITS,
+                 source_height - 1) : y;
+ 
+-        if (!solid && !qcom_probe_display_read(s,
++        if (!solid && !qcom_probe_display_read(s, &page_cache,
+                     s->scanout[4] + source_y * stride, row, source_width * 4)) {
+             /*
+              * Earlier rows may already have changed in the surface. Ensure
+              * the next successful frame also notifies those partial writes.
+              */
++            qcom_probe_display_page_clear(&page_cache);
+             s->scanout_needs_full_update = true;
+             return false;
+         }
+-        for (unsigned x = 0; x < width; x++) {
+-            uint32_t packed;
+-            unsigned source_x = scale & MDP_SCALE_X_ENABLE ?
+-                MIN((uint64_t)x * s->scanout[0x5c / 4] >> MDP_SCALE_PHASE_BITS,
+-                    source_width - 1) : x;
+-
+-            if (solid) {
+-                converted[x] = s->solid_color & 0xffffff;
+-                continue;
++        if (solid) {
++            uint32_t color = s->solid_color & 0xffffff;
++            for (unsigned x = 0; x < width; x++) {
++                converted[x] = color;
++            }
++        } else if (fast_bgrx) {
++            for (unsigned x = 0; x < width; x++) {
++                converted[x] = ldl_le_p(row + x * 4) & 0xffffffU;
++            }
++        } else if (fast_rgbx) {
++            for (unsigned x = 0; x < width; x++) {
++                uint32_t packed = ldl_le_p(row + x * 4);
++                converted[x] = ((packed & 0xffU) << 16) | (packed & 0xff00U) |
++                               ((packed >> 16) & 0xffU);
++            }
++        } else {
++            for (unsigned x = 0; x < width; x++) {
++                uint32_t packed;
++                unsigned source_x = scale & MDP_SCALE_X_ENABLE ?
++                    MIN((uint64_t)x * s->scanout[0x5c / 4] >> MDP_SCALE_PHASE_BITS,
++                        source_width - 1) : x;
++
++                packed = ldl_le_p(row + source_x * 4);
++
++                /* MDP component numbers: 0=G, 1=B, 2=R, 3=A. */
++                converted[x] = rgb_to_pixel32(
++                    (packed >> component_shift[2]) & component_mask[2],
++                    (packed >> component_shift[0]) & component_mask[0],
++                    (packed >> component_shift[1]) & component_mask[1]);
+             }
+-            packed = ldl_le_p(row + source_x * 4);
+-
+-            /* MDP component numbers: 0=G, 1=B, 2=R, 3=A. */
+-            converted[x] = rgb_to_pixel32(
+-                (packed >> component_shift[2]) & component_mask[2],
+-                (packed >> component_shift[0]) & component_mask[0],
+-                (packed >> component_shift[1]) & component_mask[1]);
+         }
+         if (!s->damage_scanout || s->scanout_needs_full_update ||
+             memcmp(destination, converted, width * sizeof(*converted))) {
+@@ -564,6 +656,7 @@ static bool qcom_probe_display_update(void *opaque)
+             last_changed = y + 1;
+         }
+     }
++    qcom_probe_display_page_clear(&page_cache);
+     if (last_changed > first_changed) {
+         qemu_console_update(s->console, 0, first_changed, width,
+                               last_changed - first_changed);
+@@ -655,12 +748,59 @@ static void qcom_probe_latch_scanout(QcomMdp4ProbeState *s, uint32_t flush)
+     }
+ }
+ 
++static const uint8_t *qcom_probe_draw_read_page(void *opaque, uint32_t address)
++{
++    QcomMdp4ProbeState *s = opaque;
++    QcomProbeDrawCache *cache = s->draw_cache;
++    uint32_t vpage = address & ~(uint32_t)(QCOM_DRAW_PAGE_SIZE - 1);
++    unsigned vslot = ((vpage >> 12) ^ (vpage >> 21)) & (QCOM_DRAW_VTLB_ENTRIES - 1);
++    QcomProbeVtlbEntry *ve;
++    QcomProbeRamPage *page;
++    hwaddr physical;
++
++    if (!cache) {
++        return NULL;
++    }
++    ve = &cache->vtlb[vslot];
++    if (ve->valid && ve->vpage == vpage) {
++        page = &cache->pages[ve->page_slot];
++        if (page->mapping.mrs.mr && page->address == ve->paddr) {
++            return page->mapping.ptr;
++        }
++    }
++    if (!qcom_probe_gpu_address(s, vpage, &physical)) {
++        return NULL;
++    }
++    page = qcom_probe_draw_page(s, physical, false);
++    if (!page) {
++        return NULL;
++    }
++    if (!ve->valid) {
++        cache->used_vtlb[cache->used_vtlb_count++] = vslot;
++    }
++    ve->vpage = vpage;
++    ve->paddr = page->address;
++    ve->page_slot = page - cache->pages;
++    ve->valid = true;
++    return page->mapping.ptr;
++}
++
+ static bool qcom_probe_gpu_read32(QcomMdp4ProbeState *s, uint32_t address,
+                                   uint32_t *value)
+ {
+     hwaddr physical;
+ 
+-    return !(address & 3) && qcom_probe_gpu_address(s, address, &physical) &&
++    if (address & 3) {
++        return false;
++    }
++    if (s->draw_cache) {
++        const uint8_t *ptr = qcom_probe_draw_read_page(s, address);
++        if (ptr) {
++            *value = ldl_le_p(ptr + (address & (QCOM_DRAW_PAGE_SIZE - 1)));
++            return true;
++        }
++    }
++    return qcom_probe_gpu_address(s, address, &physical) &&
+            qcom_probe_draw_ram32(s, physical, value, false);
+ }
+ 
+@@ -715,17 +855,25 @@ static bool qcom_probe_draw_read_bytes(void *opaque, uint32_t address,
+         return false;
+     }
+     while (length) {
+-        hwaddr physical;
+         unsigned offset = address & (QCOM_DRAW_PAGE_SIZE - 1);
+         size_t chunk = MIN(length, QCOM_DRAW_PAGE_SIZE - offset);
+-        if (!qcom_probe_gpu_address(opaque, address, &physical)) {
+-            return false;
+-        }
+-        QcomProbeRamPage *page = qcom_probe_draw_page(opaque, physical, false);
+-        if (!page) {
+-            return false;
++        const uint8_t *ptr = qcom_probe_draw_read_page(opaque, address);
++
++        if (ptr) {
++            memcpy(bytes, ptr + offset, chunk);
++        } else {
++            hwaddr physical;
++            QcomProbeRamPage *page;
++
++            if (!qcom_probe_gpu_address(opaque, address, &physical)) {
++                return false;
++            }
++            page = qcom_probe_draw_page(opaque, physical, false);
++            if (!page) {
++                return false;
++            }
++            address_space_read_cached(&page->mapping, offset, bytes, chunk);
+         }
+-        address_space_read_cached(&page->mapping, offset, bytes, chunk);
+         bytes += chunk;
+         address += chunk;
+         length -= chunk;
+@@ -949,7 +1097,6 @@ static QcomProbeCommandResult qcom_probe_execute_packet(
+         return QCOM_CP_DONE;
+     case CP_OPCODE_DRAW_INDX: {
+         bool a225 = (s->gpu_chip_id & 0xffffff00U) == ADRENO_A225;
+-        QcomProbeDrawCache cache = {0};
+         QcomA2xxDrawContext context = {
+             .registers = regs,
+             .shader = {s->shader_instructions[0], s->shader_instructions[1]},
+@@ -967,6 +1114,7 @@ static QcomProbeCommandResult qcom_probe_execute_packet(
+ #endif
+             .opaque = s,
+             .read_word = qcom_probe_draw_read,
++            .read_page = qcom_probe_draw_read_page,
+             .write_word = qcom_probe_draw_write,
+             .writable_word = qcom_probe_draw_writable,
+             .writable_range = qcom_probe_draw_writable_range,
+@@ -985,7 +1133,7 @@ static QcomProbeCommandResult qcom_probe_execute_packet(
+                                         "A225 empty context-switch draw");
+             return QCOM_CP_DONE;
+         }
+-        s->draw_cache = s->draw_cache_enabled ? &cache : NULL;
++        s->draw_cache = s->draw_cache_enabled ? s->draw_cache_buf : NULL;
+ #ifdef CONFIG_DARWIN
+         qcom_a2xx_metal_begin_draw(s->metal);
+ #endif
+@@ -1010,11 +1158,11 @@ static QcomProbeCommandResult qcom_probe_execute_packet(
+                                                 payload[2], payload[4]);
+         } else {
+             s->draw_cache = NULL;
+-            qcom_probe_draw_cache_clear(&cache);
++            qcom_probe_draw_cache_clear(s->draw_cache_buf);
+             return QCOM_CP_UNSUPPORTED;
+         }
+         s->draw_cache = NULL;
+-        qcom_probe_draw_cache_clear(&cache);
++        qcom_probe_draw_cache_clear(s->draw_cache_buf);
+         if (!success) {
+             if (s->draw_failure != context.failure ||
+                 s->draw_failure_detail != context.failure_detail) {
+@@ -1456,6 +1604,7 @@ static void qcom_mdp4_probe_init(Object *obj)
+     QcomMdp4ProbeState *s = QCOM_MDP4_PROBE(obj);
+     SysBusDevice *busdev = SYS_BUS_DEVICE(obj);
+ 
++    s->draw_cache_buf = g_new0(QcomProbeDrawCache, 1);
+     s->command_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                    qcom_probe_process_ring, s);
+     s->display_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+@@ -1489,6 +1638,7 @@ static void qcom_mdp4_probe_finalize(Object *obj)
+ #endif
+     timer_free(s->command_timer);
+     timer_free(s->display_timer);
++    g_free(s->draw_cache_buf);
+     for (unsigned i = 0; i < QCOM_MDP4_PROBE_BANKS; i++) {
+         g_free(s->banks[i].registers);
+     }
+diff --git a/include/hw/display/qcom-adreno-a2xx.h b/include/hw/display/qcom-adreno-a2xx.h
+index 51c76cd..4bcdcd3 100644
+--- a/include/hw/display/qcom-adreno-a2xx.h
++++ b/include/hw/display/qcom-adreno-a2xx.h
+@@ -25,6 +25,8 @@ typedef struct QcomA2xxDrawContext {
+ #endif
+     void *opaque;
+     bool (*read_word)(void *opaque, uint32_t address, uint32_t *value);
++    /* Optional direct 4 KiB host RAM page lookup valid for one DRAW_INDX. */
++    const uint8_t *(*read_page)(void *opaque, uint32_t page_address);
+     /* Validate a primitive's destinations before committing its pixels. */
+     bool (*writable_word)(void *opaque, uint32_t address);
+     bool (*write_word)(void *opaque, uint32_t address, uint32_t value);

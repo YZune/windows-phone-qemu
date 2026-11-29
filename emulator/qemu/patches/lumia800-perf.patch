@@ -1,0 +1,53 @@
+diff --git a/hw/arm/lumia800-bridge.h b/hw/arm/lumia800-bridge.h
+index 09a316f..c888ec4 100644
+--- a/hw/arm/lumia800-bridge.h
++++ b/hw/arm/lumia800-bridge.h
+@@ -230,10 +230,29 @@ static bool searay_bridge_update(void *opaque)
+     DisplaySurface *surface;
+ 
+     if (searay_bridge_call(s, WP7_FRAME, 0, 0, 0, &reply) && reply.value) {
++        const size_t row_bytes = WP7_FRAME_WIDTH * 4;
++        const uint8_t *src = s->bridge_frame;
++        uint8_t *dst;
++        int dst_stride;
++        unsigned first_changed = WP7_FRAME_HEIGHT;
++        unsigned last_changed = 0;
++
+         surface = qemu_console_surface(s->bridge_console);
+-        if (memcmp(surface_data(surface), s->bridge_frame, WP7_FRAME_BYTES)) {
+-            memcpy(surface_data(surface), s->bridge_frame, WP7_FRAME_BYTES);
+-            qemu_console_update(s->bridge_console, 0, 0, WP7_FRAME_WIDTH, WP7_FRAME_HEIGHT);
++        dst = surface_data(surface);
++        dst_stride = surface_stride(surface);
++        for (unsigned y = 0; y < WP7_FRAME_HEIGHT; y++) {
++            const uint8_t *src_row = src + y * row_bytes;
++            uint8_t *dst_row = dst + y * dst_stride;
++
++            if (memcmp(dst_row, src_row, row_bytes)) {
++                memcpy(dst_row, src_row, row_bytes);
++                first_changed = MIN(first_changed, y);
++                last_changed = y + 1;
++            }
++        }
++        if (last_changed > first_changed) {
++            qemu_console_update(s->bridge_console, 0, first_changed,
++                                WP7_FRAME_WIDTH, last_changed - first_changed);
+         }
+     }
+     return true;
+@@ -285,10 +304,13 @@ static void searay_bridge_pointer_event(DeviceState *device, QemuConsole *src,
+             s->bridge_y = qemu_input_scale_axis(event->abs.value,
+                 INPUT_EVENT_ABS_MIN, INPUT_EVENT_ABS_MAX, 0, WP7_FRAME_HEIGHT - 1);
+         }
+-        s->bridge_touch_changed = true;
++        if (s->bridge_pressed) {
++            s->bridge_touch_changed = true;
++        }
+         break;
+     case INPUT_EVENT_KIND_BTN:
+-        if (event->btn.button == INPUT_BUTTON_LEFT) {
++        if (event->btn.button == INPUT_BUTTON_LEFT &&
++            s->bridge_pressed != event->btn.down) {
+             s->bridge_pressed = event->btn.down;
+             s->bridge_touch_changed = true;
+         }

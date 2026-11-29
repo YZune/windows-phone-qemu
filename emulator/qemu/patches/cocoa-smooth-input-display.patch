@@ -1,0 +1,385 @@
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+index 47bc408..02e46ac 100644
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -102,7 +102,123 @@ static void cocoa_switch(DisplayChangeListener *dcl,
+ static const char *pending_display_id;
+ static bool phone_navigation;
+ static bool retail_phone_navigation;
++static bool phone_touchscreen;
+ #define PHONE_NAV_HEIGHT 88
++#define COCOA_MIN_REFRESH_MS 16
++#define COCOA_CLIPBOARD_POLL_MS 500
++#define COCOA_INPUT_QUEUE_SIZE 64
++
++typedef struct CocoaPointerEvent {
++    bool is_abs;
++    bool has_pos;
++    bool has_btn;
++    bool release_all;
++    bool down;
++    InputButton button;
++    int x;
++    int y;
++    int w;
++    int h;
++} CocoaPointerEvent;
++
++static QemuMutex cocoa_input_lock;
++static CocoaPointerEvent cocoa_input_queue[COCOA_INPUT_QUEUE_SIZE];
++static unsigned cocoa_input_head;
++static unsigned cocoa_input_count;
++static QEMUBH *cocoa_input_bh;
++static bool cocoa_locks_initialized;
++
++static QemuMutex cocoa_dirty_lock;
++static bool cocoa_dirty_valid;
++static bool cocoa_dirty_scheduled;
++static int cocoa_dirty_x0;
++static int cocoa_dirty_y0;
++static int cocoa_dirty_x1;
++static int cocoa_dirty_y1;
++static int64_t last_clipboard_check_ms = -COCOA_CLIPBOARD_POLL_MS;
++
++static void cocoa_input_bh_cb(void *opaque)
++{
++    CocoaPointerEvent batch[COCOA_INPUT_QUEUE_SIZE];
++    unsigned count = 0;
++
++    qemu_mutex_lock(&cocoa_input_lock);
++    while (cocoa_input_count > 0 && count < COCOA_INPUT_QUEUE_SIZE) {
++        batch[count++] = cocoa_input_queue[cocoa_input_head];
++        cocoa_input_head = (cocoa_input_head + 1) % COCOA_INPUT_QUEUE_SIZE;
++        cocoa_input_count--;
++    }
++    qemu_mutex_unlock(&cocoa_input_lock);
++
++    if (!dcl.con) {
++        return;
++    }
++    for (unsigned i = 0; i < count; i++) {
++        const CocoaPointerEvent *ev = &batch[i];
++
++        if (ev->release_all) {
++            qemu_input_queue_btn(dcl.con, INPUT_BUTTON_LEFT, false);
++            qemu_input_queue_btn(dcl.con, INPUT_BUTTON_RIGHT, false);
++            qemu_input_queue_btn(dcl.con, INPUT_BUTTON_MIDDLE, false);
++            qemu_input_event_sync();
++            continue;
++        }
++        if (ev->has_pos) {
++            if (ev->is_abs) {
++                qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, ev->x, 0, ev->w);
++                qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, ev->y, 0, ev->h);
++            } else {
++                qemu_input_queue_rel(dcl.con, INPUT_AXIS_X, ev->x);
++                qemu_input_queue_rel(dcl.con, INPUT_AXIS_Y, ev->y);
++            }
++        }
++        if (ev->has_btn) {
++            qemu_input_queue_btn(dcl.con, ev->button, ev->down);
++        }
++        qemu_input_event_sync();
++    }
++}
++
++static void cocoa_input_push(const CocoaPointerEvent *ev)
++{
++    if (!cocoa_locks_initialized) {
++        return;
++    }
++    qemu_mutex_lock(&cocoa_input_lock);
++    if (!ev->has_btn && !ev->release_all && cocoa_input_count > 0) {
++        unsigned tail = (cocoa_input_head + cocoa_input_count - 1) %
++                        COCOA_INPUT_QUEUE_SIZE;
++        CocoaPointerEvent *last = &cocoa_input_queue[tail];
++
++        if (!last->has_btn && !last->release_all && last->is_abs == ev->is_abs) {
++            if (ev->is_abs) {
++                last->x = ev->x;
++                last->y = ev->y;
++                last->w = ev->w;
++                last->h = ev->h;
++            } else {
++                last->x += ev->x;
++                last->y += ev->y;
++            }
++            if (cocoa_input_bh) {
++                qemu_bh_schedule(cocoa_input_bh);
++            }
++            qemu_mutex_unlock(&cocoa_input_lock);
++            return;
++        }
++    }
++    if (cocoa_input_count == COCOA_INPUT_QUEUE_SIZE) {
++        cocoa_input_head = (cocoa_input_head + 1) % COCOA_INPUT_QUEUE_SIZE;
++        cocoa_input_count--;
++    }
++    cocoa_input_queue[(cocoa_input_head + cocoa_input_count) %
++                      COCOA_INPUT_QUEUE_SIZE] = *ev;
++    cocoa_input_count++;
++    if (cocoa_input_bh) {
++        qemu_bh_schedule(cocoa_input_bh);
++    }
++    qemu_mutex_unlock(&cocoa_input_lock);
++}
+ 
+ static CGInterpolationQuality zoom_interpolation = kCGInterpolationNone;
+ static NSTextField *pauseLabel;
+@@ -607,8 +723,11 @@ - (void) updateUIInfoLocked
+             CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(displayLink);
+             CVDisplayLinkRelease(displayLink);
+             if (!(period.flags & kCVTimeIsIndefinite)) {
+-                qemu_console_listener_set_refresh(&dcl,
+-                                                  1000 * period.timeValue / period.timeScale);
++                uint64_t interval = 1000 * period.timeValue / period.timeScale;
++                if (interval < COCOA_MIN_REFRESH_MS) {
++                    interval = COCOA_MIN_REFRESH_MS;
++                }
++                qemu_console_listener_set_refresh(&dcl, interval);
+                 info.refresh_rate = (int64_t)1000 * period.timeScale / period.timeValue;
+             }
+         }
+@@ -826,12 +945,18 @@ - (void)pressPhoneKey:(unsigned int)key
+ 
+ - (bool) handleEvent:(NSEvent *)event
+ {
+-    if (phone_navigation && (event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp) &&
++    NSEventType type = [event type];
++    if (!allow_events ||
++        (type != NSEventTypeKeyDown && type != NSEventTypeKeyUp &&
++         type != NSEventTypeFlagsChanged && type != NSEventTypeScrollWheel)) {
++        return false;
++    }
++    if (phone_navigation && (type == NSEventTypeKeyDown || type == NSEventTypeKeyUp) &&
+         !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
+                                   NSEventModifierFlagShift | NSEventModifierFlagOption))) {
+         unsigned int key = cocoa_keycode_to_linux(event.keyCode);
+         if (key == KEY_ESC || key == KEY_F2 || key == KEY_F3) {
+-            if (event.type == NSEventTypeKeyDown && !event.isARepeat) {
++            if (type == NSEventTypeKeyDown && !event.isARepeat) {
+                 [self pressPhoneKey:key];
+             }
+             return true;
+@@ -1073,6 +1198,32 @@ - (bool) handleEventLocked:(NSEvent *)event
+     }
+ }
+ 
++- (void) enqueueMouseEvent:(NSEvent *)event hasButton:(bool)hasButton
++                    button:(InputButton)button down:(bool)down
++{
++    CocoaPointerEvent ev = {
++        .is_abs = isAbsoluteEnabled,
++        .has_pos = true,
++        .has_btn = hasButton,
++        .down = down,
++        .button = button,
++    };
++
++    if (isAbsoluteEnabled) {
++        NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
++
++        /* Note that the origin for Cocoa mouse coords is bottom left, not top left. */
++        ev.x = (int)p.x;
++        ev.y = (int)(screen.height - p.y);
++        ev.w = screen.width;
++        ev.h = screen.height;
++    } else {
++        ev.x = (int)[event deltaX];
++        ev.y = (int)[event deltaY];
++    }
++    cocoa_input_push(&ev);
++}
++
+ - (void) handleMouseEvent:(NSEvent *)event button:(InputButton)button down:(bool)down
+ {
+     if (phone_navigation && down) {
+@@ -1086,11 +1237,7 @@ - (void) handleMouseEvent:(NSEvent *)event button:(InputButton)button down:(bool
+         return;
+     }
+ 
+-    with_bql(^{
+-        qemu_input_queue_btn(dcl.con, button, down);
+-    });
+-
+-    [self handleMouseEvent:event];
++    [self enqueueMouseEvent:event hasButton:true button:button down:down];
+ }
+ 
+ - (void) handleMouseEvent:(NSEvent *)event
+@@ -1099,20 +1246,7 @@ - (void) handleMouseEvent:(NSEvent *)event
+         return;
+     }
+ 
+-    with_bql(^{
+-        if (isAbsoluteEnabled) {
+-            NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
+-
+-            /* Note that the origin for Cocoa mouse coords is bottom left, not top left. */
+-            qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, p.x, 0, screen.width);
+-            qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, screen.height - p.y, 0, screen.height);
+-        } else {
+-            qemu_input_queue_rel(dcl.con, INPUT_AXIS_X, [event deltaX]);
+-            qemu_input_queue_rel(dcl.con, INPUT_AXIS_Y, [event deltaY]);
+-        }
+-
+-        qemu_input_event_sync();
+-    });
++    [self enqueueMouseEvent:event hasButton:false button:INPUT_BUTTON_LEFT down:false];
+ }
+ 
+ - (void) mouseExited:(NSEvent *)event
+@@ -1131,6 +1265,9 @@ - (void) mouseEntered:(NSEvent *)event
+ 
+ - (void) mouseMoved:(NSEvent *)event
+ {
++    if (phone_touchscreen && isAbsoluteEnabled) {
++        return;
++    }
+     [self handleMouseEvent:event];
+ }
+ 
+@@ -1246,11 +1383,8 @@ - (void) raiseAllKeys
+ 
+ - (void) raiseAllButtons
+ {
+-    with_bql(^{
+-        qemu_input_queue_btn(dcl.con, INPUT_BUTTON_LEFT, false);
+-        qemu_input_queue_btn(dcl.con, INPUT_BUTTON_RIGHT, false);
+-        qemu_input_queue_btn(dcl.con, INPUT_BUTTON_MIDDLE, false);
+-    });
++    CocoaPointerEvent ev = { .release_all = true };
++    cocoa_input_push(&ev);
+ }
+ @end
+ 
+@@ -1457,6 +1591,7 @@ - (void)applicationDidFinishLaunching: (NSNotification *) note
+ {
+     COCOA_DEBUG("QemuCocoaAppController: applicationDidFinishLaunching\n");
+     allow_events = true;
++    [cocoaView updateUIInfo];
+ }
+ 
+ - (void)applicationWillTerminate:(NSNotification *)aNotification
+@@ -2153,12 +2288,60 @@ static int cocoa_main(void)
+ static void cocoa_update(DisplayChangeListener *dcl,
+                          int x, int y, int w, int h)
+ {
++    bool schedule = false;
++
+     COCOA_DEBUG("qemu_cocoa: cocoa_update\n");
++    if (w <= 0 || h <= 0) {
++        return;
++    }
+ 
+-    dispatch_async(dispatch_get_main_queue(), ^{
+-        NSRect rect = NSMakeRect(x, [cocoaView gscreen].height - y - h, w, h);
+-        [cocoaView setNeedsDisplayInRect:rect];
+-    });
++    qemu_mutex_lock(&cocoa_dirty_lock);
++    if (!cocoa_dirty_valid) {
++        cocoa_dirty_x0 = x;
++        cocoa_dirty_y0 = y;
++        cocoa_dirty_x1 = x + w;
++        cocoa_dirty_y1 = y + h;
++        cocoa_dirty_valid = true;
++    } else {
++        cocoa_dirty_x0 = MIN(cocoa_dirty_x0, x);
++        cocoa_dirty_y0 = MIN(cocoa_dirty_y0, y);
++        cocoa_dirty_x1 = MAX(cocoa_dirty_x1, x + w);
++        cocoa_dirty_y1 = MAX(cocoa_dirty_y1, y + h);
++    }
++    if (!cocoa_dirty_scheduled) {
++        cocoa_dirty_scheduled = true;
++        schedule = true;
++    }
++    qemu_mutex_unlock(&cocoa_dirty_lock);
++
++    if (schedule) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            int x0, y0, x1, y1;
++            bool valid;
++
++            qemu_mutex_lock(&cocoa_dirty_lock);
++            valid = cocoa_dirty_valid;
++            x0 = cocoa_dirty_x0;
++            y0 = cocoa_dirty_y0;
++            x1 = cocoa_dirty_x1;
++            y1 = cocoa_dirty_y1;
++            cocoa_dirty_valid = false;
++            cocoa_dirty_scheduled = false;
++            qemu_mutex_unlock(&cocoa_dirty_lock);
++
++            if (valid) {
++                QEMUScreen scr = [cocoaView gscreen];
++                x0 = CLAMP(x0, 0, scr.width);
++                y0 = CLAMP(y0, 0, scr.height);
++                x1 = CLAMP(x1, 0, scr.width);
++                y1 = CLAMP(y1, 0, scr.height);
++                if (x1 > x0 && y1 > y0) {
++                    NSRect rect = NSMakeRect(x0, scr.height - y1, x1 - x0, y1 - y0);
++                    [cocoaView setNeedsDisplayInRect:rect];
++                }
++            }
++        });
++    }
+ }
+ 
+ static void cocoa_switch(DisplayChangeListener *dcl,
+@@ -2198,15 +2381,19 @@ static void cocoa_refresh(DisplayChangeListener *dcl)
+     }
+     qemu_console_hw_update(dcl->con);
+ 
+-    if (cbchangecount != [[NSPasteboard generalPasteboard] changeCount]) {
+-        qemu_clipboard_info_unref(cbinfo);
+-        cbinfo = qemu_clipboard_info_new(&cbpeer, QEMU_CLIPBOARD_SELECTION_CLIPBOARD);
+-        if ([[NSPasteboard generalPasteboard] availableTypeFromArray:@[NSPasteboardTypeString]]) {
+-            cbinfo->types[QEMU_CLIPBOARD_TYPE_TEXT].available = true;
++    int64_t now_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++    if (now_ms - last_clipboard_check_ms >= COCOA_CLIPBOARD_POLL_MS) {
++        last_clipboard_check_ms = now_ms;
++        if (cbchangecount != [[NSPasteboard generalPasteboard] changeCount]) {
++            qemu_clipboard_info_unref(cbinfo);
++            cbinfo = qemu_clipboard_info_new(&cbpeer, QEMU_CLIPBOARD_SELECTION_CLIPBOARD);
++            if ([[NSPasteboard generalPasteboard] availableTypeFromArray:@[NSPasteboardTypeString]]) {
++                cbinfo->types[QEMU_CLIPBOARD_TYPE_TEXT].available = true;
++            }
++            qemu_clipboard_update(cbinfo);
++            cbchangecount = [[NSPasteboard generalPasteboard] changeCount];
++            qemu_event_set(&cbevent);
+         }
+-        qemu_clipboard_update(cbinfo);
+-        cbchangecount = [[NSPasteboard generalPasteboard] changeCount];
+-        qemu_event_set(&cbevent);
+     }
+ 
+     [pool release];
+@@ -2236,6 +2423,11 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
+     const char *navigation = g_getenv("WP8_COCOA_NAVIGATION");
+     retail_phone_navigation = g_strcmp0(navigation, "retail") == 0;
+     phone_navigation = retail_phone_navigation || g_strcmp0(navigation, "1") == 0;
++    phone_touchscreen = phone_navigation || pending_display_id != NULL;
++    qemu_mutex_init(&cocoa_input_lock);
++    qemu_mutex_init(&cocoa_dirty_lock);
++    cocoa_locks_initialized = true;
++    cocoa_input_bh = qemu_bh_new(cocoa_input_bh_cb, NULL);
+ 
+     // Pull this console process up to being a fully-fledged graphical
+     // app with a menubar and Dock icon
+@@ -2313,6 +2505,16 @@ static void cocoa_display_cleanup(void)
+     }
+ 
+     qemu_console_unregister_listener(&dcl);
++    if (cocoa_locks_initialized) {
++        QEMUBH *bh;
++        qemu_mutex_lock(&cocoa_input_lock);
++        bh = cocoa_input_bh;
++        cocoa_input_bh = NULL;
++        qemu_mutex_unlock(&cocoa_input_lock);
++        if (bh) {
++            qemu_bh_delete(bh);
++        }
++    }
+     g_clear_pointer(&kbd, qkbd_state_free);
+     qemu_remove_mouse_mode_change_notifier(&mouse_mode_change_notifier);
+     qemu_clipboard_peer_unregister(&cbpeer);
