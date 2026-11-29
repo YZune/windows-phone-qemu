@@ -2,9 +2,9 @@
 
 [Project home](../../README.md) · [简体中文](../zh-CN/build.md)
 
-The ARM guests share one patched QEMU on Apple Silicon. The builder and firmware extractors require Apple Clang, the macOS SDK and Python 3.11 or newer (the commands below install Homebrew `python@3.12`, since macOS Command Line Tools ships Python 3.9; launchers and `qmp.py` work with `python3`). Install the Apple command line tools with `xcode-select --install` if needed, and run all commands from the repository root.
+The ARM guests share one patched QEMU on Apple Silicon. Building QEMU requires Apple Clang and the macOS SDK. Install the Apple command line tools with `xcode-select --install` if needed. The build and firmware extraction scripts require Python 3.11 or newer, and the examples use Homebrew `python@3.12`. The launchers and `qmp.py` also work with the Command Line Tools' `python3`, including Python 3.9. Run the commands from the repository root.
 
-The x86 SDK guest uses a stock QEMU package instead. [SDK x86 guide](sdk-x86.md)
+The x86 SDK guest uses a stock QEMU package. [SDK x86 guide](sdk-x86.md)
 
 ## Build QEMU and qemu-img
 
@@ -44,7 +44,9 @@ The first two Python tests exercise MDP4 display commits and Adreno 225 context 
 
 The Lumia 800 guide includes the additional CERF build. The other two ARM guests use the QEMU build above. [Lumia 800](lumia800.md) · [FLUID8660 build 9513](qcdx-9513.md) · [Lumia 820](lumia820.md)
 
-The launchers print a session directory containing `qmp.sock`. In a second terminal at the repository root, set `run` to that directory. Coordinates span the `480 × 800` touchscreen (`0..479`, `0..799`), and `shot` accepts a bare `.png` filename saved inside `$run`. For a running WP8 guest, these commands query its state, save a screenshot, tap, swipe up, send a key (`esc`, `f2`, `f3`) and close the session.
+The launchers print a session directory containing `qmp.sock`. In a second terminal at the repository root, set `run` to that directory. Use coordinates from `0..479` and `0..799` for the `480 × 800` touchscreen. Give `shot` a filename such as `home.png` to save the screenshot inside `$run`.
+
+On WP8, wait for the guest to initialize the `qcdx` display before taking a screenshot. If QEMU reports that `qcdx` has no console during startup, retry `shot` after the display initializes. The example queries state, saves a screenshot, taps, swipes up, sends an F2 key event and closes the session.
 
 ```sh
 run="runs/9513-EXAMPLE"
@@ -56,7 +58,7 @@ python3 emulator/qmp.py "$run" key f2
 python3 emulator/qmp.py "$run" quit
 ```
 
-For an interactive or `--headless` Lumia 800 session, `status`, `tap`, `swipe`, `key` (including `f12` for power) and `quit` work the same way. Pass `--device primary` when capturing screenshots, since Lumia 800 exposes a single display console rather than WP8’s `qcdx` display ID.
+For a windowed or `--headless` Lumia 800 session, set `run` to that session directory. `status`, `tap`, `swipe`, `key` (including `f12` for power) and `quit` work the same way. Select the primary display for screenshots.
 
 ```sh
 python3 emulator/qmp.py "$run" shot home.png --device primary

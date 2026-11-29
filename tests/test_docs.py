@@ -3,33 +3,45 @@
 from html.parser import HTMLParser
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 import unittest
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "docs"
-FENCES = re.compile(r"^```(\w*)\n(.*?)^```[ \t]*$", re.M | re.S)
-HEADING = re.compile(r"^#{1,6}[ \t]+(.+?)[ \t]*$", re.M)
+FENCES = re.compile(r"^```([\w-]*)[ \t]*\r?\n(.*?)^```[ \t]*\r?$", re.M | re.S)
+HEADING = re.compile(r"^#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*\r?$", re.M)
 MARKDOWN_IMAGE = re.compile(r"!\[([^\]\n]*)\]\(([^)\s]+)\)")
 MARKDOWN_LINK = re.compile(r"\[[^\]\n]*\]\(([^)\s]+)\)")
 
 
-def github_slug(heading):
-    cleaned = re.sub(r"`([^`]*)`", r"\1", heading.strip()).lower()
-    cleaned = re.sub(r"[^\w -]", "", cleaned)
-    return cleaned.replace(" ", "-")
+def heading_anchors(prose):
+    anchors = set()
+    for heading in HEADING.findall(prose):
+        slug = re.sub(r"[^\w -]", "", heading.strip().lower()).replace(" ", "-")
+        anchor = slug
+        suffix = 1
+        while anchor in anchors:
+            anchor = f"{slug}-{suffix}"
+            suffix += 1
+        anchors.add(anchor)
+    return anchors
 
 
 class Page(HTMLParser):
     def __init__(self, path):
         super().__init__()
-        text = path.read_text(encoding="utf-8")
+        text = path.read_bytes().decode("utf-8")
         prose = FENCES.sub("", text)
-        self.examples = [code.strip() for lang, code in FENCES.findall(text) if lang in ("sh", "text")]
-        self.anchors = {github_slug(title) for title in HEADING.findall(prose)}
+        self.examples = [(lang, code) for lang, code in FENCES.findall(text) if lang in ("sh", "text")]
+        self.anchors = heading_anchors(prose)
         self.targets = MARKDOWN_LINK.findall(prose)
-        self.images = [(src, alt) for alt, src in MARKDOWN_IMAGE.findall(prose)]
+        self.images = []
         self.feed(prose)
+        self.close()
+
+    def handle_data(self, data):
+        self.images.extend((src, alt) for alt, src in MARKDOWN_IMAGE.findall(data))
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -41,6 +53,28 @@ class Page(HTMLParser):
 
 
 class DocumentationTests(unittest.TestCase):
+    def test_page_extracts_examples_anchors_and_images(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "guide.md"
+            path.write_bytes(
+                (
+                    "## 构建 `QEMU`\r\n"
+                    "## 构建 `QEMU` ##\r\n"
+                    "\r\n"
+                    "```sh\r\n"
+                    "  echo ok  \r\n"
+                    "## Inside the example\r\n"
+                    "```\r\n"
+                    "\r\n"
+                    '<img src="first.png" alt="First">\r\n'
+                    "![Second](second.png)\r\n"
+                ).encode("utf-8")
+            )
+            page = Page(path)
+        self.assertEqual(page.examples, [("sh", "  echo ok  \r\n## Inside the example\r\n")])
+        self.assertEqual(page.anchors, {"构建-qemu", "构建-qemu-1"})
+        self.assertEqual(page.images, [("first.png", "First"), ("second.png", "Second")])
+
     def test_translations_and_local_links(self):
         english = DOCS / "en"
         chinese = DOCS / "zh-CN"

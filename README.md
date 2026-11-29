@@ -16,7 +16,7 @@ Run Nokia Lumia 800 and Lumia 820 retail firmware, or a FLUID8660 development im
 | --- | --- | --- |
 | Lumia 800 RM-801 · 7.5 Tango (8773) and 7.8 (8862) | Both retail kernels reach setup and Start. Touch, navigation keys, Simplified Chinese and reboot with the same eMMC were tested. The graphical session uses a separate CERF process. | [Lumia 800 guide](docs/en/lumia800.md) |
 | FLUID8660 / QCDX · 8.0.9513.258 | Start, scrolling the app list and Calculator work. The optional navigation service handles Back and Start. The Shell acknowledges Search, but opening the search page is unverified. | [Build 9513 guide](docs/en/qcdx-9513.md) |
-| Lumia 820 RM-825 · 8.0.9903.10 | The stock disk reaches setup and stops offline at Nokia warranty registration. A disk with `SkipOOBE` enabled after app setup reaches Start, Calculator and the three navigation keys. Some Adreno drawing can still freeze the display. | [Lumia 820 guide](docs/en/lumia820.md) |
+| Lumia 820 RM-825 · 8.0.9903.10 | The stock disk reaches setup and stops offline at Nokia warranty registration. On a disk configured with `SkipOOBE` after bundled apps finished installing, Start, Calculator and all three navigation keys worked in testing. Some Adreno drawing can still freeze the display. | [Lumia 820 guide](docs/en/lumia820.md) |
 | Windows Phone 8 SDK · x86 8.0.9903.10 | The SDK image reaches Start using stock PC emulation. | [SDK x86 guide](docs/en/sdk-x86.md) |
 
 ## Quick start

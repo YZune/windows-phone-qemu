@@ -26,12 +26,14 @@ python3.12 emulator/lumia820/prepare_ssdt.py guest/images/lumia820-stock.raw \
 
 ## 启动已配置的磁盘与操作方式
 
-离线首次设置会在完成预装应用（`PrepinCompleted=1`）后停在需要联网的 Nokia 保固页面。若在基于 `guest/images/lumia820-stock.raw` 的 `qcow2` 写入层上到达该阶段后启用固件内置的 `SkipOOBE` 注册表项，后续启动即可直接进入磁贴主屏（本仓库不生成或附带预配置写入层）。如果已有这样的本地写入层，将其放在 `runtime/lumia820-configured.qcow2`，并让它引用的后端磁盘保留在原路径。
+离线首次设置会在完成应用预装（`PrepinCompleted=1`）后停在 Nokia 保固页面。到达该页面后，保留 `--fresh` 会话中的 `disk.qcow2`。关闭客体后，用离线编辑工具打开写入层中的 MainOS NTFS 分区，将 `Windows\System32\config\SOFTWARE` 的 `Microsoft\Shell\Oobe` 下名为 `SkipOOBE` 的 DWORD 值设为 `1`。实测按此设置准备的磁盘可启动到磁贴主屏。
+
+将已配置的写入层放在 `runtime/lumia820-configured.qcow2`，并让它引用的后端磁盘保留在原路径。[离线磁盘编辑工具](qcdx-9513.md#离线编辑写入层)
 
 ```sh
 ./launchers/lumia820.command
 ```
 
-用鼠标点击或拖动 `480 × 800` 的模拟触屏。`--fresh` 和已配置会话均通过 HID-over-I²C 原生驱动窗口底部的三枚导航键（无需额外安装客体服务）：**Esc** 返回、**F2** 开始、**F3** 搜索。
+用鼠标点击或拖动 `480 × 800` 的模拟触屏。`--fresh` 和已配置会话的 Cocoa 窗口均显示三枚导航键，按键由客体内置的 HID-over-I²C 驱动处理。**Esc** 返回，**F2** 打开开始页，**F3** 打开搜索页。
 
 每次启动都会在 `runs/` 下创建独立写入层和 NVRAM 副本。使用 `--fresh` 时，新写入层基于 `guest/images/lumia820-stock.raw`。`--headless` 用于 QMP 检查，编译着色器后可加 `--metal` 尝试实验性渲染。[可选 Metal 渲染](build.md#windows-phone-8-的可选-metal-渲染) · [QMP 命令](build.md#启动客体和查看画面)

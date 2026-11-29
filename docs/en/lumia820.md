@@ -26,12 +26,14 @@ The AML from iASL `20260408` had SHA-256 `1569ec826a1806641201d6709191be6d19aacc
 
 ## Boot a configured disk and controls
 
-Offline first-time setup finishes installing bundled apps (`PrepinCompleted=1`) before stopping at the online Nokia warranty page. A `qcow2` overlay backed by `guest/images/lumia820-stock.raw` with the firmware’s `SkipOOBE` registry setting enabled after that point boots straight to Start (this repository does not generate or bundle a preconfigured overlay). If you have such a local overlay, place it at `runtime/lumia820-configured.qcow2` and keep its backing disk at the path recorded in the overlay.
+Offline first-time setup finishes installing bundled apps (`PrepinCompleted=1`) before stopping at the Nokia warranty page. Keep the session’s `disk.qcow2` from a `--fresh` run that reached this page. With the guest stopped, open the overlay’s MainOS NTFS partition in an offline editor. In `Windows\System32\config\SOFTWARE`, set the `SkipOOBE` DWORD under `Microsoft\Shell\Oobe` to `1`. The disk prepared with this setting booted to Start in testing.
+
+Place your configured overlay at `runtime/lumia820-configured.qcow2` and keep its backing disk at the path recorded in the overlay. [Offline disk editing options](qcdx-9513.md#edit-the-overlay-offline)
 
 ```sh
 ./launchers/lumia820.command
 ```
 
-Use the mouse to tap or drag on the `480 × 800` touchscreen. Both `--fresh` and configured sessions expose the Lumia HID-over-I²C buttons in the Cocoa window bar without an extra guest service: **Esc** goes back, **F2** opens Start, and **F3** opens Search.
+Use the mouse to tap or drag on the `480 × 800` touchscreen. The Cocoa window shows three navigation buttons in both `--fresh` and configured sessions. The buttons use the guest’s built-in HID-over-I²C driver. **Esc** goes back, **F2** opens Start, and **F3** opens Search.
 
 Each launch creates a separate disk layer and NVRAM copy under `runs/`. With `--fresh`, the new layer uses `guest/images/lumia820-stock.raw`. Add `--headless` for QMP inspection, or `--metal` to try the experimental renderer after building the shader. [Optional Metal renderer](build.md#optional-metal-renderer-for-windows-phone-8) · [QMP commands](build.md#start-a-guest-and-inspect-its-screen)
