@@ -8,7 +8,7 @@ The x86 SDK image (`8.0.9903.10`) reaches Start on an Apple Silicon Mac using st
 
 ## Boot the SDK image
 
-From the repository root, run `mkdir -p guest/images`. Place `Flash.vhd` from your Windows Phone 8.0 SDK in that directory, then run the following commands.
+From the repository root, run `mkdir -p guest/images`. Extract the WVGA `Flash.vhd` image from your Windows Phone 8.0 SDK into `guest/images/`, then run the following commands.
 
 ```sh
 brew install qemu
@@ -17,4 +17,6 @@ qemu-system-i386 -machine pc -accel tcg,thread=multi -cpu max -smp 2 -m 1024 \
   -vga std -nic none -display cocoa
 ```
 
-This starts a Cocoa window with two emulated CPUs and 1 GiB of RAM. With `snapshot=on`, disk writes are temporary and are discarded when QEMU exits. The ARM retail image of the same OS build has a different boot procedure. [Lumia 820 retail guide](lumia820.md)
+This starts a Cocoa window with two emulated CPUs and 1 GiB of RAM. Because it uses stock PC VGA rather than the custom phone window, the window is larger than the `480 × 800` phone region at the top left, and clicking inside grabs the host pointer (press **Ctrl+Alt+G** to release it). With `snapshot=on`, disk writes are temporary and are discarded when QEMU exits.
+
+The ARM retail image of the same OS build has a separate boot procedure and custom display/touch stack. [Lumia 820 retail guide](lumia820.md)

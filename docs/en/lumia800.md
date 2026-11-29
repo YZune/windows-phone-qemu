@@ -11,7 +11,9 @@ QEMU TCG executes the original Windows CE kernel. For an interactive session, a 
 
 ## Build the peripherals for interactive use
 
-Use CMake 3.25 or later, Ninja, nlohmann-json and libslirp 4.9 or later. The following commands fetch the pinned `libCerfCore` and its submodules, apply the hardware patch and install the helper. Run them from the repository root. The 7.8 kernel probe only needs QEMU and the extracted firmware. [CERF license](../../licenses/CERF-1.1.txt)
+Use CMake 3.25 or later, Ninja, nlohmann-json and libslirp 4.9 or later. The following commands fetch the pinned `libCerfCore` and its submodules, apply the hardware patch and install the helper. Run them from the repository root. [CERF license](../../licenses/CERF-1.1.txt)
+
+If you only want to run the headless 7.8 kernel probe, skip this section; it only needs QEMU and the extracted firmware.
 
 ```sh
 brew install cmake ninja nlohmann-json libslirp
@@ -32,11 +34,11 @@ Keep `cerf-peripherals` and `db.json` from the same build together. The launcher
 
 ## Prepare and launch one firmware version
 
-Run `mkdir -p downloads/retail-wp7` and place your RM-801 retail ZIP there. The extractor checks the archive SHA-1, ESCO CRCs recorded in the Nokia VPL and NK partition bounds. Use a new output directory for extraction. The `--keep-esco` option retains the ESCO files needed by the graphical session.
+Run `mkdir -p downloads/retail-wp7` and place your RM-801 retail ZIP there. The extractor checks the archive SHA-1, ESCO CRCs recorded in the Nokia VPL and NK partition bounds, and always writes `userdata-erase.esco` plus the kernel handoff files. Use a new output directory for extraction, and pass `--keep-esco` to retain `boot.esco` for the graphical session.
 
 ### Windows Phone 7.8 · France 059M405
 
-The expected ZIP SHA-1 is `c68bf66c8d1f3f509d5a9ed238a48500644078e1`. The extractor checks it by default.
+The expected ZIP SHA-1 is `c68bf66c8d1f3f509d5a9ed238a48500644078e1` (checked by default; pass `--archive-sha1` for another RM-801 package).
 
 ```sh
 python3.12 emulator/lumia800/prepare.py \
@@ -55,19 +57,19 @@ python3.12 emulator/lumia800/prepare.py \
 ./launchers/lumia800-tango.command
 ```
 
-On the test Mac, a first Tango boot with a fresh eMMC took about two and a half minutes to reach the Dutch welcome screen.
+On an Apple M5 Max, a first Tango boot with a fresh eMMC took about two and a half minutes to reach the Dutch welcome screen.
 
 ## Controls and saved sessions
 
 Click or drag on the screen. **Esc** goes back, **F2** or **Home** opens Start, **F3** sends Search, and **F12** presses the power button to sleep or wake the phone.
 
-Each launcher reopens its own eMMC. Version 7.8 uses `runs/wp7-lumia800-retail/` and Tango uses `runs/wp7-lumia800-retail-8773/`. To try first-time setup with a separate disk, add `--fresh`. This headless example saves screenshots at 5 and 30 seconds and then exits.
+Each launcher reopens and locks its own eMMC directory so only one session uses it at a time: version 7.8 uses `runs/wp7-lumia800-retail/` and Tango uses `runs/wp7-lumia800-retail-8773/`. Add `--fresh` to try first-time setup or run a parallel session on a separate disk, or `--headless` to drive the session over QMP. This headless example saves screenshots at 5 and 30 seconds and then exits. [QMP screen capture and input](build.md#start-a-guest-and-inspect-its-screen)
 
 ```sh
 ./launchers/lumia800-wp78.command --fresh --headless --capture-at 5 30
 ```
 
-To inspect early boot on 7.8, run the standalone probe. It records kernel checkpoints and registers in the printed session directory. [QMP screen capture](build.md)
+To inspect early kernel boot on 7.8 without CERF or a display, run the standalone probe. It records kernel checkpoints, SMD channels and registers in the printed session directory.
 
 ```sh
 ./launchers/lumia800-probe.command --seconds 6
