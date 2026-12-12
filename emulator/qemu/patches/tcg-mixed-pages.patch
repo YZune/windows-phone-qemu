@@ -1,0 +1,104 @@
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -189,6 +189,8 @@ static void *l1_map[V_L1_MAX_SIZE];
+ 
+ struct PageDesc {
+     QemuSpin lock;
++    /* Each set bit identifies 1/32 of this page known to contain no TB. */
++    uint32_t data_regions;
+     /* list of TBs intersecting this ram page */
+     uintptr_t first_tb;
+ };
+@@ -672,6 +674,7 @@ static void tb_remove_all_1(int level, void **lp)
+         for (i = 0; i < V_L2_SIZE; ++i) {
+             page_lock(&pd[i]);
+             pd[i].first_tb = (uintptr_t)NULL;
++            pd[i].data_regions = 0;
+             page_unlock(&pd[i]);
+         }
+     } else {
+@@ -705,6 +708,7 @@ static void tb_page_add(PageDesc *p, TranslationBlock *tb, unsigned int n)
+     tb->page_next[n] = p->first_tb;
+     page_already_protected = p->first_tb != 0;
+     p->first_tb = (uintptr_t)tb | n;
++    p->data_regions = 0;
+ 
+     /*
+      * If some code is already present, then the pages are already
+@@ -1098,6 +1102,15 @@ bool tb_invalidate_phys_page_unwind(CPUState *cpu, tb_page_addr_t addr,
+     return false;
+ }
+ #else
++/* Inclusive range within a single page. */
++static uint32_t tb_page_regions(tb_page_addr_t start, tb_page_addr_t last)
++{
++    unsigned first = (start & ~TARGET_PAGE_MASK) >> (TARGET_PAGE_BITS - 5);
++    unsigned final = (last & ~TARGET_PAGE_MASK) >> (TARGET_PAGE_BITS - 5);
++
++    return (UINT32_MAX << first) & (UINT32_MAX >> (31 - final));
++}
++
+ /*
+  * @p must be non-NULL.
+  * Call with all @pages locked.
+@@ -1115,6 +1128,7 @@ tb_invalidate_phys_page_range__locked(CPUState *cpu,
+     PageForEachNext n;
+     bool current_tb_modified = false;
+     TranslationBlock *current_tb = NULL;
++    uint32_t data_regions = UINT32_MAX;
+ 
+     /* Range may not cross a page. */
+     tcg_debug_assert(((start ^ last) & TARGET_PAGE_MASK) == 0);
+@@ -1139,6 +1153,16 @@ tb_invalidate_phys_page_range__locked(CPUState *cpu,
+             tb_start = tb_page_addr1(tb);
+             tb_last = tb_start + (tb_last & ~TARGET_PAGE_MASK);
+         }
++        /*
++         * Remember gaps while walking the list. Removing code can only
++         * leave this estimate conservative. Linking a new TB clears it.
++         * Leave pages with spanning TBs to the full locking path.
++         */
++        if (tb_page_addr1(tb) != -1 || !tb->size) {
++            data_regions = 0;
++        } else {
++            data_regions &= ~tb_page_regions(tb_start, tb_last);
++        }
+         if (!(tb_last < start || tb_start > last)) {
+             if (unlikely(current_tb == tb) &&
+                 (tb_cflags(current_tb) & CF_COUNT_MASK) != 1) {
+@@ -1156,6 +1180,7 @@ tb_invalidate_phys_page_range__locked(CPUState *cpu,
+         }
+     }
+ 
++    p->data_regions = data_regions;
+     /* if no code remaining, no need to continue to use slow writes */
+     if (!p->first_tb) {
+         tlb_unprotect_code(start);
+@@ -1214,7 +1239,25 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
+ 
+     if (p) {
+         ram_addr_t last = start + len - 1;
+-        struct page_collection *pages = page_collection_lock(start, last);
++        struct page_collection *pages;
++
++        /*
++         * Phone guests write data on pages shared with translated code.
++         * A write wholly inside a known gap cannot invalidate a TB. Keep
++         * the normal unprotect path when the last TB has gone away.
++         */
++        if (len && !((start ^ last) & TARGET_PAGE_MASK)) {
++            uint32_t regions = tb_page_regions(start, last);
++            bool data_only;
++
++            page_lock(p);
++            data_only = p->first_tb && !(regions & ~p->data_regions);
++            page_unlock(p);
++            if (data_only) {
++                return;
++            }
++        }
++        pages = page_collection_lock(start, last);
+ 
+         tb_invalidate_phys_page_range__locked(cpu, pages, p,
+                                               start, last, ra);
