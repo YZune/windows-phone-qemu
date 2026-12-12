@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Check blank MDP4 overlay latching at a real virtual frame boundary."""
+"""Check MDP4 overlay latching and the DSI PHY power transition."""
+import json
 from pathlib import Path
 from os import environ
 from socket import AF_UNIX, SOCK_STREAM, socket
@@ -17,10 +18,19 @@ FLUSH = 0x5118000
 MIXER = 0x5110100
 INTERRUPT = 0x5100054
 CLEAR = 0x5100058
+PLL_CTRL = 0x4700200
+PLL_READY = 0x4700280
 FRAME_NS = 16_666_667
 
 
 def check(qtest):
+    for control in (0, 1, 3, 2, 1, 0):
+        qtest(f'writel {PLL_CTRL:#x} {control}')
+        assert qtest(f'readl {PLL_READY:#x}') == control & 1
+        qtest(f'writel {PLL_READY:#x} {1 - (control & 1)}')
+        assert qtest(f'readl {PLL_READY:#x}') == control & 1
+    print('DSI PHY lock follows PLL enable and ignores writes to status')
+
     qtest(f'writel {MIXER:#x} 0x100')
     qtest(f'writel {FLUSH:#x} 1')
     qtest(f'clock_step {FRAME_NS}')
@@ -44,15 +54,16 @@ def check(qtest):
     print('Disconnected mixer with pending RGB bit: only overlay is acknowledged')
 
 
-def run_qtest(check_registers, *options):
+def run_qtest(check_registers, *options, machine_args=None, accelerator='qtest'):
+    if machine_args is None:
+        machine_args = ('-M', MACHINE, '-cpu', 'max', '-m', '1G',
+                        '-global', 'qcom-mdp4-probe.boot-lcdc=on')
     with TemporaryDirectory(prefix='mdp-', dir='/tmp') as temp:
         sock = Path(temp) / 'qtest'
         with (Path(temp) / 'stderr').open('w+b') as log:
-            vm = Popen([BINARY,
-                        '-M', MACHINE, '-accel', 'qtest', '-cpu', 'max', '-m', '1G',
+            vm = Popen([BINARY, *machine_args, '-accel', accelerator,
                         '-nodefaults', '-no-user-config', '-display', 'none',
                         '-serial', 'none', '-monitor', 'none',
-                        '-global', 'qcom-mdp4-probe.boot-lcdc=on',
                         '-qtest', f'unix:{sock},server=on,wait=off', '-qtest-log', 'none', *options],
                        stderr=log)
             try:
@@ -81,6 +92,32 @@ def run_qtest(check_registers, *options):
                 if vm.poll() is None:
                     vm.terminate()
                 vm.wait(timeout=5)
+
+
+def run_qtest_qmp(check, *options):
+    """Expose the monitor alongside qtest for input and renderer checks."""
+    with TemporaryDirectory(prefix='mdp-qmp-', dir='/tmp') as temp:
+        endpoint = str(Path(temp) / 'qmp')
+
+        def connected(qtest):
+            with socket(AF_UNIX, SOCK_STREAM) as sock:
+                sock.settimeout(5)
+                sock.connect(endpoint)
+                with sock.makefile('rwb', buffering=0) as stream:
+                    def qmp(command, **arguments):
+                        request = dict(execute=command, arguments=arguments)
+                        stream.write(json.dumps(request).encode() + b'\n')
+                        while True:
+                            reply = json.loads(stream.readline())
+                            assert 'error' not in reply, reply
+                            if 'return' in reply:
+                                return reply['return']
+
+                    assert 'QMP' in json.loads(stream.readline())
+                    qmp('qmp_capabilities')
+                    check(qtest, qmp)
+
+        run_qtest(connected, *options, '-qmp', f'unix:{endpoint},server=on,wait=off')
 
 
 if __name__ == '__main__':

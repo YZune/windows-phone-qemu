@@ -1,0 +1,411 @@
+diff --git a/hw/arm/virt.c b/hw/arm/virt.c
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -2949,9 +2949,9 @@
+     return true;
+ }
+ 
+-static void create_winrt_devices(const VirtMachineState *vms)
++static void create_winrt_devices(VirtMachineState *vms)
+ {
+-    DeviceState *dev, *card;
++    DeviceState *dev, *card, *panel = NULL;
+     SysBusDevice *sbd;
+     DriveInfo *di = drive_get(IF_SD, 0, 0);
+ 
+@@ -2972,7 +2972,8 @@
+         SysBusDevice *gpu = SYS_BUS_DEVICE(qdev_new(TYPE_QCOM_MDP4_PROBE));
+         MachineState *ms = MACHINE(vms);
+ 
+-        DEVICE(gpu)->id = g_strdup("qcdx");
++        panel = DEVICE(gpu);
++        panel->id = g_strdup("qcdx");
+         sysbus_realize_and_unref(gpu, &error_fatal);
+         for (unsigned i = 0; i < QCOM_MDP4_PROBE_BANKS; i++) {
+             /* Native vendor MMIO occupies otherwise unused portions of NOR. */
+@@ -3003,6 +3004,12 @@
+ 
+         DEVICE(input)->id = g_strdup("native-touch");
+         sysbus_realize_and_unref(input, &error_fatal);
++        vms->winrt_qcom_phone_keys =
++            object_property_get_bool(OBJECT(input), "hid-over-i2c", &error_abort);
++        if (vms->winrt_qcom_phone_keys) {
++            qdev_connect_gpio_out_named(panel, "panel-off", 0,
++                qdev_get_gpio_in_named(DEVICE(input), "panel-off", 0));
++        }
+         sysbus_mmio_map_overlap(input, 0, 0x00800000, 2);
+         sysbus_mmio_map_overlap(input, 1, 0x16280000, 2);
+         sysbus_mmio_map_overlap(input, 2, 0x16200000, 2);
+diff --git a/include/hw/arm/virt.h b/include/hw/arm/virt.h
+--- a/include/hw/arm/virt.h
++++ b/include/hw/arm/virt.h
+@@ -183,6 +183,7 @@
+     bool winrt_qfprom_probe;
+     bool winrt_qcdx_probe;
+     bool winrt_qcom_cypress_touch;
++    bool winrt_qcom_phone_keys;
+     char *winrt_qcdx_ssdt_file;
+     GBytes *winrt_qcdx_ssdt;
+     bool winrt_pci;
+diff --git a/hw/arm/virt-acpi-build.c b/hw/arm/virt-acpi-build.c
+--- a/hw/arm/virt-acpi-build.c
++++ b/hw/arm/virt-acpi-build.c
+@@ -144,6 +144,38 @@
+ 
+     aml_append(scope, dev);
+     aml_append(table, scope);
++}
++
++/* The phone driver expects the complete five-entry button array. Only
++ * the power switch is wired. The other four pull-ups stay inactive. */
++static void acpi_dsdt_add_phone_buttons(Aml *scope)
++{
++    uint8_t buttons[] = { 0, 2, 3, 7, 8 };
++    uint8_t active[ARRAY_SIZE(buttons)] = { 0 };
++    Aml *dev = aml_device("BTN0");
++    Aml *crs = aml_resource_template();
++    Aml *method;
++
++    aml_append(dev, aml_name_decl("_HID", aml_string("QCOM2066")));
++    aml_append(dev, aml_name_decl("_CID", aml_string("PNP0C40")));
++    aml_append(dev, aml_name_decl("_UID", aml_int(0)));
++    for (unsigned i = 0; i < ARRAY_SIZE(buttons); i++) {
++        uint32_t pin = 16 + i;
++
++        aml_append(crs, aml_gpio_int(AML_CONSUMER, AML_EDGE, AML_ACTIVE_BOTH,
++                            i ? AML_EXCLUSIVE : AML_EXCLUSIVE_AND_WAKE,
++                            AML_PULL_UP, 0, &pin, 1, "\\_SB.GIO0", NULL, 0));
++    }
++    method = aml_method("_CRS", 0, AML_NOTSERIALIZED);
++    aml_append(method, aml_return(crs));
++    aml_append(dev, method);
++    method = aml_method("BNWP", 0, AML_NOTSERIALIZED);
++    aml_append(method, aml_return(aml_buffer(sizeof(buttons), buttons)));
++    aml_append(dev, method);
++    method = aml_method("BNAS", 0, AML_NOTSERIALIZED);
++    aml_append(method, aml_return(aml_buffer(sizeof(active), active)));
++    aml_append(dev, method);
++    aml_append(scope, dev);
+ }
+ 
+ static void acpi_dsdt_add_winrt(Aml *scope, VirtMachineState *vms)
+@@ -159,6 +191,9 @@
+     };
+     int i;
+ 
++    if (vms->winrt_qcom_phone_keys) {
++        acpi_dsdt_add_phone_buttons(scope);
++    }
+     if (vms->winrt_tegra_timer) {
+         Aml *dev = aml_device("TGT0");
+ 
+@@ -1357,6 +1392,11 @@
+         .xdsdt_tbl_offset = &dsdt_tbl_offset,
+     };
+ 
++    /* The retail power-button driver wakes the display via S0 idle. */
++    if (vms->winrt_qcom_phone_keys) {
++        fadt.flags |= 1 << ACPI_FADT_F_LOW_POWER_S0_IDLE_CAPABLE;
++    }
++
+     switch (vms->psci_conduit) {
+     case QEMU_PSCI_CONDUIT_DISABLED:
+         fadt.arm_boot_arch = 0;
+diff --git a/include/hw/acpi/aml-build.h b/include/hw/acpi/aml-build.h
+--- a/include/hw/acpi/aml-build.h
++++ b/include/hw/acpi/aml-build.h
+@@ -166,6 +166,7 @@
+ typedef enum {
+     AML_ACTIVE_HIGH = 0,
+     AML_ACTIVE_LOW = 1,
++    AML_ACTIVE_BOTH = 2, /* GPIO interrupts only */
+ } AmlActiveHighAndLow;
+ 
+ /*
+diff --git a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
+--- a/hw/acpi/aml-build.c
++++ b/hw/acpi/aml-build.c
+@@ -935,9 +935,9 @@
+         build_append_int_noprefix(var->buf, pin_list[i], 2);
+     }
+ 
+-    /* Resource Source Name */
+-    build_append_namestring(var->buf, "%s", resource_source_name);
+-    build_append_byte(var->buf, '\0');
++    /* ResourceSource is a NUL-terminated string, not an encoded AML
++     * NameString. A multi-segment path must match the length above. */
++    g_array_append_vals(var->buf, resource_source_name, resource_source_name_len);
+ 
+     /* Vendor-defined Data */
+     if (vendor_data != NULL) {
+diff --git a/hw/input/qcom-msm8660-input.c b/hw/input/qcom-msm8660-input.c
+--- a/hw/input/qcom-msm8660-input.c
++++ b/hw/input/qcom-msm8660-input.c
+@@ -122,6 +122,7 @@
+ #define QUP_IN_BLOCK_MODE   (1 << 12)
+ /* Output: 16-byte blocks/64-byte FIFO; input: 4-byte blocks/32-byte FIFO. */
+ #define QUP_IO_CAPS         ((1U << 0) | (1U << 2) | (2U << 7))
++#define PHONE_POWER_PIN 16 /* BTN0, first GpioInt on the retail phone */
+ #define GPIO_INTR_ACTIVE_HIGH (1U << 1)
+ #define GPIO_INTR_EDGE        (1U << 2)
+ #define GPIO_REGISTER(pin, reg) (0x1000 + 0x10 * (pin) + (reg))
+@@ -158,6 +159,11 @@
+     unsigned report_count;
+     uint8_t phone_buttons;
+     QEMUTimer *report_timer;
++    QEMUTimer *wake_timer;
++    int64_t next_wake_ns;
++    bool power_pressed;
++    bool panel_off;
++    bool wake_contact;
+     int x;
+     int y;
+     uint32_t max_x;
+@@ -176,13 +182,67 @@
+     return s->hid_over_i2c ? 11 : 61;
+ }
+ 
+-static void native_gpio_irq(QcomNativeInputState *s)
++static bool native_gpio_pending(QcomNativeInputState *s, unsigned pin)
+ {
+-    unsigned pin = native_touch_pin(s);
+     uint32_t enabled = s->gpio[GPIO_REGISTER(pin, 8) / 4];
+     uint32_t pending = s->gpio[GPIO_REGISTER(pin, 12) / 4];
+ 
+-    qemu_set_irq(s->gpio_irq, (enabled & pending & 1) != 0);
++    return enabled & pending & 1;
++}
++
++static void native_gpio_irq(QcomNativeInputState *s)
++{
++    qemu_set_irq(s->gpio_irq, native_gpio_pending(s, native_touch_pin(s)) ||
++                 (s->hid_over_i2c && native_gpio_pending(s, PHONE_POWER_PIN)));
++}
++
++static void native_panel_state(void *opaque, int line, int level)
++{
++    QcomNativeInputState *s = opaque;
++
++    s->panel_off = level;
++}
++
++/* The GPIO driver alternates polarity to detect both edges. Re-sample
++ * level interrupts when armed, in case release beat the polarity change. */
++static void native_power_sample(QcomNativeInputState *s, bool changed)
++{
++    uint32_t config = s->gpio[GPIO_REGISTER(PHONE_POWER_PIN, 8) / 4];
++    bool high = s->gpio[GPIO_REGISTER(PHONE_POWER_PIN, 4) / 4] & 1;
++
++    if ((config & 1) && (changed || !(config & GPIO_INTR_EDGE)) &&
++        high == !!(config & GPIO_INTR_ACTIVE_HIGH)) {
++        s->gpio[GPIO_REGISTER(PHONE_POWER_PIN, 12) / 4] |= 1;
++    }
++}
++
++static void native_power_update(void *opaque)
++{
++    QcomNativeInputState *s = opaque;
++    uint32_t *level = &s->gpio[GPIO_REGISTER(PHONE_POWER_PIN, 4) / 4];
++    bool high = !s->power_pressed && !timer_pending(s->wake_timer);
++
++    if ((*level & 1) != high) {
++        *level = (*level & ~1U) | high;
++        native_power_sample(s, true);
++        native_gpio_irq(s);
++    }
++}
++
++/* A tap while the panel is off pulses the power key. Consume the entire
++ * contact even if the display returns before its last move or release. */
++static void native_wake_contact(QcomNativeInputState *s, bool down)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (down && !s->wake_contact && !s->power_pressed &&
++        now >= s->next_wake_ns &&
++        (s->gpio[GPIO_REGISTER(PHONE_POWER_PIN, 8) / 4] & 1)) {
++        s->next_wake_ns = now + NANOSECONDS_PER_SECOND;
++        timer_mod_ns(s->wake_timer, now + 180 * SCALE_MS);
++        native_power_update(s);
++    }
++    s->wake_contact = down;
+ }
+ 
+ static void native_touch_ready(QcomNativeInputState *s, bool ready)
+@@ -541,6 +601,9 @@
+         }
+     } else {
+         s->gpio[offset / 4] = value;
++        if (s->hid_over_i2c && offset == GPIO_REGISTER(PHONE_POWER_PIN, 8)) {
++            native_power_sample(s, false);
++        }
+     }
+     native_gpio_irq(s);
+ }
+@@ -671,6 +734,10 @@
+     uint8_t button, buttons;
+ 
+     switch (key) {
++    case KEY_F12:
++        s->power_pressed = down;
++        native_power_update(s);
++        return;
+     case KEY_ESC:
+         button = HID_BUTTON_BACK;
+         break;
+@@ -708,8 +775,15 @@
+         }
+         s->input_dirty |= s->contact;
+     } else if (event->type == INPUT_EVENT_KIND_BTN &&
+-               event->btn.button == INPUT_BUTTON_LEFT &&
+-               s->contact != event->btn.down) {
++               event->btn.button == INPUT_BUTTON_LEFT) {
++        if (s->hid_over_i2c && (s->wake_contact ||
++                               (s->panel_off && !s->contact))) {
++            native_wake_contact(s, event->btn.down);
++            return;
++        }
++        if (s->contact == event->btn.down) {
++            return;
++        }
+         s->contact_changed = true;
+         s->contact = event->btn.down;
+         s->input_dirty = true;
+@@ -772,6 +846,9 @@
+     s->hid_reset_pending = false;
+     s->contact = s->input_dirty = s->contact_changed = false;
+     s->phone_buttons = 0;
++    s->panel_off = s->wake_contact = s->power_pressed = false;
++    s->next_wake_ns = 0;
++    timer_del(s->wake_timer);
+     s->report_pending = false;
+     s->report_head = s->report_count = 0;
+     timer_del(s->report_timer);
+@@ -792,6 +869,7 @@
+         error_setg(errp, "Native touch coordinate limits must fit 16 bits");
+         return;
+     }
++    s->wake_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, native_power_update, s);
+     s->report_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, native_touch_next, s);
+     s->input = qemu_input_handler_register(dev, s->hid_over_i2c ?
+                                          &native_hid_input_handler :
+@@ -803,6 +881,7 @@
+     QcomNativeInputState *s = QCOM_NATIVE_INPUT(dev);
+ 
+     qemu_input_handler_unregister(s->input);
++    timer_free(s->wake_timer);
+     timer_free(s->report_timer);
+ }
+ 
+@@ -811,6 +890,7 @@
+     QcomNativeInputState *s = QCOM_NATIVE_INPUT(obj);
+     SysBusDevice *bus = SYS_BUS_DEVICE(obj);
+ 
++    qdev_init_gpio_in_named(DEVICE(obj), native_panel_state, "panel-off", 1);
+     memory_region_init_io(&s->gpio_mmio, obj, &native_gpio_ops, s,
+                           "msm8660-tlmm", GPIO_SIZE);
+     memory_region_init_io(&s->qup_mmio, obj, &native_qup_ops, s,
+diff --git a/hw/display/qcom-mdp4-probe.c b/hw/display/qcom-mdp4-probe.c
+--- a/hw/display/qcom-mdp4-probe.c
++++ b/hw/display/qcom-mdp4-probe.c
+@@ -95,6 +95,7 @@
+     QcomMdp4ProbeBank banks[QCOM_MDP4_PROBE_BANKS];
+     MemoryRegion vram;
+     qemu_irq irq[QCOM_MDP4_PROBE_IRQS];
++    qemu_irq panel_off;
+     uint32_t me_init[18];
+     bool me_initialized;
+     bool upload_endian_workaround;
+@@ -205,6 +206,11 @@
+ 
+ /* MDP4 primary LCD path: RGB1 or VIG1 -> mixer 0 -> DMA_P -> LCDC. */
+ #define MDP_BANK 0
++#define DSI_BANK 1
++#define DSI_PHY_PLL_CTRL_0 0x200
++#define DSI_PHY_PLL_RDY 0x280
++#define DSI_PHY_PLL_ENABLE (1U << 0)
++#define DSI_PHY_PLL_LOCKED (1U << 0)
+ #define MDP_SMMU_BANK 9
+ #define MDP_IRQ 0
+ #define MDP_INTR_ENABLE 0x50
+@@ -1490,6 +1496,11 @@
+     QcomMdp4ProbeBank *bank = opaque;
+     uint32_t value = bank->registers[offset / sizeof(uint32_t)];
+ 
++    if (bank->index == DSI_BANK && offset == DSI_PHY_PLL_RDY) {
++        /* The virtual DSI PHY locks synchronously when its PLL is enabled. */
++        value = (bank->registers[DSI_PHY_PLL_CTRL_0 / 4] & DSI_PHY_PLL_ENABLE)
++                ? DSI_PHY_PLL_LOCKED : 0;
++    }
+     if (bank->repeated_reads && bank->last_read_offset == offset &&
+         bank->last_read_value == value) {
+         bank->repeated_reads++;
+@@ -1508,6 +1519,37 @@
+                                  current_cpu->cc->get_pc(current_cpu) : 0);
+     }
+     return value;
++}
++
++static void qcom_probe_panel_power(QcomMdp4ProbeState *s, bool enabled)
++{
++    DisplaySurface *surface;
++
++    if (!s->panel_off) {
++        return;
++    }
++    if (enabled) {
++        qemu_set_irq(s->panel_off, 0);
++        return;
++    }
++    /* The PLL can be reprogrammed mid-frame. Only a stopped mixer and
++     * disabled PLL together mean that the panel has been switched off. */
++    if (s->banks[MDP_BANK].registers[MDP_MIXER_CONFIG / 4]) {
++        return;
++    }
++    qemu_set_irq(s->panel_off, 1);
++    s->scanout_needs_full_update = true;
++    if (!s->console || !s->scanout_flush) {
++        return;
++    }
++    surface = qemu_console_surface(s->console);
++    if (surface && !surface_is_placeholder(surface)) {
++        /* This console owns a copy of the pixels, never the guest buffer. */
++        memset(surface_data(surface), 0,
++               surface_stride(surface) * surface_height(surface));
++        qemu_console_update(s->console, 0, 0, surface_width(surface),
++                            surface_height(surface));
++    }
+ }
+ 
+ static void qcom_mdp4_probe_write(void *opaque, hwaddr offset, uint64_t value,
+@@ -1520,6 +1562,14 @@
+                               value, current_cpu ?
+                               current_cpu->cc->get_pc(current_cpu) : 0);
+     bank->repeated_reads = 0;
++    if (bank->index == DSI_BANK && offset == DSI_PHY_PLL_RDY) {
++        return;
++    }
++    if (bank->index == DSI_BANK && offset == DSI_PHY_PLL_CTRL_0) {
++        qcom_probe_panel_power(bank->owner, value & DSI_PHY_PLL_ENABLE);
++    } else if (bank->index == MDP_BANK && offset == MDP_MIXER_CONFIG && value) {
++        qemu_set_irq(bank->owner->panel_off, 0);
++    }
+     if (bank->index == MDP_BANK && offset == MDP_INTR_CLEAR) {
+         bank->registers[MDP_INTR_STATUS / 4] &= ~value;
+         qcom_probe_update_mdp_irq(bank->owner);
+@@ -1619,6 +1669,7 @@
+     timer_del(s->command_timer);
+     timer_del(s->display_timer);
+     memset(s->scanout, 0, sizeof(s->scanout));
++    qemu_set_irq(s->panel_off, 0);
+     s->scanout_flush = 0;
+     s->scanout_identity_csc = false;
+     s->scanout_needs_full_update = true;
+@@ -1645,6 +1696,7 @@
+     QcomMdp4ProbeState *s = QCOM_MDP4_PROBE(obj);
+     SysBusDevice *busdev = SYS_BUS_DEVICE(obj);
+ 
++    qdev_init_gpio_out_named(DEVICE(obj), &s->panel_off, "panel-off", 1);
+     s->draw_cache_buf = g_new0(QcomProbeDrawCache, 1);
+     s->command_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                    qcom_probe_process_ring, s);

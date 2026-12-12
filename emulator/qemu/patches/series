@@ -19,3 +19,6 @@ lumia820-wp81-adreno.patch
 lumia820-a225-chip-id.patch
 a2xx-vertex-index-offset.patch
 cocoa-phone-touch.patch
+lumia820-hid-level.patch
+lumia820-panel-wake.patch
+qcdx-tablet-contact.patch

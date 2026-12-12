@@ -584,7 +584,9 @@ def run_headless_deploy(qemu: Path, qemu_img: Path, raw_disk: Path, work_dir: Pa
     """Boot the staged disk and stop on this batch's completion signal."""
     bios = FIRMWARE / "QEMU_EFI-qcdx.fd"
     nvram = FIRMWARE / "nvram.fd"
-    ssdt = FIRMWARE / "rm825-9903-qcdx-input.aml"
+    ssdt = FIRMWARE / "rm825-9903-qcdx-panel.aml"
+    if not ssdt.is_file():
+        ssdt = FIRMWARE / "rm825-9903-qcdx-input.aml"
     vgabios = RUNTIME / "pc-bios/vgabios-stdvga.bin"
     for path in (bios, nvram, ssdt, vgabios):
         if not path.is_file():
@@ -610,7 +612,7 @@ def run_headless_deploy(qemu: Path, qemu_img: Path, raw_disk: Path, work_dir: Pa
         "-global", "qcom-msm8660-input.invert-y=off",
         # Exit if WP8 shuts down before deployment, so polling stops too.
         "-no-reboot",
-        # Use the configured 9903 launcher's clock for the headless boot too.
+        # Match the configured 9903 launcher's --headless clock.
         "-icount", "shift=2",
         "-M", machine, "-cpu", "cortex-a15", "-accel", "tcg,thread=single",
         "-smp", "1", "-m", "1G", "-bios", str(bios),

@@ -81,7 +81,11 @@ if sys.argv[1:3] == ["info", "--output=json"]:
 else:
     assert sys.argv[1] == "create"
     disk.write_text(json.dumps(sys.argv[1:]))""",
-            "qemu-system-arm-wp": 'print(json.dumps([sys.argv[1:], os.environ.get("WP8_COCOA_NAVIGATION")]))',
+            "qemu-system-arm-wp": """if sys.argv[1:] == ["-device", "usb-tablet,help"]:
+    if not os.environ.get("TEST_LEGACY_TABLET"):
+        print("  windows-phone=<bool>   - on/off (default: off)")
+else:
+    print(json.dumps([sys.argv[1:], os.environ.get("WP8_COCOA_NAVIGATION")]))""",
         }
         for name, code in tools.items():
             path = self.root / "runtime" / name
@@ -102,12 +106,22 @@ else:
         qemu, navigation, fmt, base = self.session(entry, "sd.qcow2")
         self.assertEqual((fmt, base.name, navigation), ("vpc", "8070-M.vhd", None))
         self.assertIn("cocoa,show-cursor=on", qemu)
+        self.assertNotIn("-icount", qemu)
+        tablet = "usb-tablet,id=pointer,port=2,msos-desc=off"
+        self.assertIn(tablet + ",windows-phone=on", qemu)
+        with patch.dict(os.environ, TEST_LEGACY_TABLET="1"):
+            older, *_ = self.session(entry, "sd.qcow2")
+            self.assertIn(tablet, older)
         self.assertFalse(any("gpu-chip-id" in arg for arg in qemu))
         overlay = self.root / "runtime/wp8-9513-navigation-keys.qcow2"
         overlay.touch()
-        _, navigation, fmt, base = self.session(entry, "sd.qcow2")
-        self.assertEqual((fmt, base, navigation), ("qcow2", overlay, "1"))
         (self.root / "runtime/pc-bios/qcom-adreno-a2xx.metallib").touch()
+        for launcher in (entry, "qcdx-9513-metal.command"):
+            with self.subTest(launcher=launcher):
+                qemu, navigation, fmt, base = self.session(launcher, "sd.qcow2")
+                self.assertEqual((fmt, base, navigation), ("qcow2", overlay, "1"))
+                self.assertIn(tablet + ",windows-phone=on", qemu)
+                self.assertNotIn("-icount", qemu)
         qemu, _, fmt, _ = self.session("qcdx-9513-metal.command", "sd.qcow2", "--fresh", "--headless")
         self.assertEqual((fmt, qemu[qemu.index("-display") + 1]), ("vpc", "none"))
         self.assertIn("qcom-mdp4-probe.metal=on", qemu)
@@ -126,6 +140,17 @@ else:
                     qemu, *_ = self.session(entry, image)
                     self.assertIn("winrt-sdhci-dma=off", qemu[qemu.index("-M") + 1].split(","))
 
+    def test_820_prefers_panel_ssdt_with_legacy_fallback(self):
+        self.install_wp8_fixtures()
+        firmware = self.root / "guest/firmware"
+        legacy = firmware / "rm825-9903-qcdx-input.aml"
+        panel = firmware / "rm825-9903-qcdx-panel.aml"
+        for expected in (legacy, panel):
+            with self.subTest(ssdt=expected):
+                expected.touch()
+                qemu, *_ = self.session("lumia820.command", "disk.qcow2")
+                self.assertIn(f"winrt-qcdx-ssdt={expected}", qemu[qemu.index("-M") + 1].split(","))
+
     def test_820_stock_and_configured_disks(self):
         self.install_wp8_fixtures()
         entry = "lumia820.command"
@@ -133,13 +158,17 @@ else:
         overlay.touch()
         qemu, navigation, fmt, base = self.session(entry, "disk.qcow2")
         self.assertEqual((fmt, base, navigation), ("qcow2", overlay, "retail"))
-        self.assertIn("shift=2", qemu)
+        self.assertNotIn("-icount", qemu)
         self.assertIn("qcom-mdp4-probe.gpu-chip-id=0x02020005", qemu)
         custom = self.root / "runtime/custom dev disk.qcow2"
         custom.write_text(json.dumps({"format": "qcow2"}))
         qemu, navigation, fmt, base = self.session(entry, "disk.qcow2", "--disk", str(custom))
         self.assertEqual((fmt, base, navigation), ("qcow2", custom, "retail"))
-        self.assertIn("shift=2", qemu)
+        self.assertNotIn("-icount", qemu)
+        for args in ((), ("--disk", str(custom))):
+            with self.subTest(headless=args):
+                qemu, *_ = self.session(entry, "disk.qcow2", "--headless", *args)
+                self.assertEqual(qemu[qemu.index("-icount") + 1], "shift=2")
         conflict = self.invoke(entry, "--fresh", "--disk", str(custom), check=False)
         self.assertEqual(conflict.returncode, 1)
         qemu, navigation, fmt, base = self.session(entry, "disk.qcow2", "--fresh", "--headless")
@@ -185,6 +214,8 @@ else:
         qemu, _, fmt, base = self.session(entry, "disk.qcow2")
         self.assertEqual((fmt, base), ("qcow2", overlay))
         self.assertIn("qcom-mdp4-probe.gpu-chip-id=0x02020500", qemu)
+        self.assertNotIn("-icount", qemu)
+        qemu, *_ = self.session(entry, "disk.qcow2", "--headless")
         self.assertNotIn("-icount", qemu)
         _, _, fmt, base = self.session(entry, "disk.qcow2", "--fresh")
         self.assertEqual((fmt, base), ("raw", disk))

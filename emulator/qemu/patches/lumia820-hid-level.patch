@@ -1,0 +1,192 @@
+diff --git a/hw/input/qcom-msm8660-input.c b/hw/input/qcom-msm8660-input.c
+--- a/hw/input/qcom-msm8660-input.c
++++ b/hw/input/qcom-msm8660-input.c
+@@ -38,6 +38,7 @@
+     uint16_t x;
+     uint16_t y;
+     bool down;
++    bool motion;
+     uint8_t buttons;
+ } NativeInputReport;
+ 
+@@ -121,6 +122,8 @@
+ #define QUP_IN_BLOCK_MODE   (1 << 12)
+ /* Output: 16-byte blocks/64-byte FIFO; input: 4-byte blocks/32-byte FIFO. */
+ #define QUP_IO_CAPS         ((1U << 0) | (1U << 2) | (2U << 7))
++#define GPIO_INTR_ACTIVE_HIGH (1U << 1)
++#define GPIO_INTR_EDGE        (1U << 2)
+ #define GPIO_REGISTER(pin, reg) (0x1000 + 0x10 * (pin) + (reg))
+ 
+ struct QcomNativeInputState {
+@@ -148,6 +151,7 @@
+     bool bootloader;
+     bool contact;
+     bool input_dirty;
++    bool contact_changed;
+     bool report_pending;
+     NativeInputReport reports[REPORT_CAPACITY];
+     unsigned report_head;
+@@ -228,7 +232,22 @@
+ {
+     QcomNativeInputState *s = opaque;
+ 
+-    if (!s->report_pending && s->report_count) {
++    if (s->hid_reset_pending || s->report_pending) {
++        /* An active-low HID interrupt can be cleared while the panel
++         * still has an unread report. Re-sample the level after the
++         * driver has had time to start its I2C read. */
++        unsigned pin = native_touch_pin(s);
++
++        if (s->hid_over_i2c &&
++            !(s->gpio[GPIO_REGISTER(pin, 4) / 4] & 1) &&
++            !(s->gpio[GPIO_REGISTER(pin, 8) / 4] &
++              (GPIO_INTR_ACTIVE_HIGH | GPIO_INTR_EDGE))) {
++            s->gpio[GPIO_REGISTER(pin, 12) / 4] |= 1;
++            native_gpio_irq(s);
++        }
++        return;
++    }
++    if (s->report_count) {
+         NativeInputReport report = s->reports[s->report_head];
+ 
+         s->report_head = (s->report_head + 1) % REPORT_CAPACITY;
+@@ -239,6 +258,7 @@
+ 
+ static void native_touch_ack(QcomNativeInputState *s)
+ {
++    timer_del(s->report_timer);
+     s->report_pending = false;
+     native_touch_ready(s, false);
+     if (s->report_count) {
+@@ -248,28 +268,80 @@
+     }
+ }
+ 
++static NativeInputReport *native_report_at(QcomNativeInputState *s, unsigned i)
++{
++    return &s->reports[(s->report_head + i) % REPORT_CAPACITY];
++}
++
++static void native_report_make_room(QcomNativeInputState *s)
++{
++    unsigned press = REPORT_CAPACITY;
++    enum { mask = HID_BUTTON_START | HID_BUTTON_SEARCH | HID_BUTTON_BACK };
++    unsigned after[mask + 1] = { 0 };
++
++    /*
++     * Never evict the end of a contact the guest may have already seen.
++     * Find a complete unreported touch, or a sequence of navigation key
++     * changes returning to an identical button mask. The two streams may
++     * be interleaved. Remove reports only from the selected stream.
++     */
++    for (unsigned i = 0; i < s->report_count; i++) {
++        NativeInputReport report = *native_report_at(s, i);
++        unsigned first, out;
++
++        if (report.kind == NATIVE_REPORT_BUTTONS) {
++            first = after[report.buttons];
++            if (!first) {
++                after[report.buttons] = i + 1;
++                continue;
++            }
++        } else if (report.down) {
++            if (!report.motion) {
++                press = i;
++            }
++            continue;
++        } else if (press != REPORT_CAPACITY) {
++            first = press;
++        } else {
++            continue;
++        }
++
++        out = first;
++        for (unsigned j = first; j < s->report_count; j++) {
++            NativeInputReport *item = native_report_at(s, j);
++
++            if (j > i || item->kind != report.kind) {
++                *native_report_at(s, out++) = *item;
++            }
++        }
++        s->report_count = out;
++        return;
++    }
++
++    /* Defensive fallback for a stream without paired contact edges. */
++    s->report_head = (s->report_head + 1) % REPORT_CAPACITY;
++    s->report_count--;
++}
++
+ static void native_report_enqueue(QcomNativeInputState *s,
+                                   NativeInputReport report)
+ {
+     unsigned tail;
+ 
+-    if (!s->report_pending && !s->report_count) {
++    if (!s->hid_reset_pending && !s->report_pending && !s->report_count) {
+         native_report_publish(s, report);
+         return;
+     }
+-    if (s->report_count && report.kind == NATIVE_REPORT_TOUCH) {
++    if (s->report_count && report.motion) {
+         tail = (s->report_head + s->report_count - 1) % REPORT_CAPACITY;
+-        if (s->reports[tail].kind == NATIVE_REPORT_TOUCH &&
+-            s->reports[tail].down == report.down) {
+-            /* Coalesce movement, while keeping press/release transitions. */
++        if (s->reports[tail].motion) {
++            /* Keep the first contact position even behind an unread report. */
+             s->reports[tail] = report;
+             return;
+         }
+     }
+     if (s->report_count == REPORT_CAPACITY) {
+-        /* Preserve the latest release if a stalled guest fills the queue. */
+-        s->report_head = (s->report_head + 1) % REPORT_CAPACITY;
+-        s->report_count--;
++        native_report_make_room(s);
+     }
+     tail = (s->report_head + s->report_count++) % REPORT_CAPACITY;
+     s->reports[tail] = report;
+@@ -514,6 +586,12 @@
+     trace_qcom_native_input_mmio(false, true, offset, value);
+     if (offset >= 0x1000 && ((offset - 0x1000) % 16) == 12) {
+         s->gpio[offset / 4] &= ~value; /* Interrupt status is W1C. */
++        if (s->hid_over_i2c && (value & 1) &&
++            offset == GPIO_REGISTER(native_touch_pin(s), 12) &&
++            (s->report_pending || s->hid_reset_pending)) {
++            timer_mod_ns(s->report_timer,
++                         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
++        }
+     } else {
+         s->gpio[offset / 4] = value;
+     }
+@@ -683,7 +761,9 @@
+         }
+         s->input_dirty |= s->contact;
+     } else if (event->type == INPUT_EVENT_KIND_BTN &&
+-               event->btn.button == INPUT_BUTTON_LEFT) {
++               event->btn.button == INPUT_BUTTON_LEFT &&
++               s->contact != event->btn.down) {
++        s->contact_changed = true;
+         s->contact = event->btn.down;
+         s->input_dirty = true;
+     }
+@@ -710,7 +790,9 @@
+         .x = x,
+         .y = y,
+         .down = s->contact,
++        .motion = !s->contact_changed,
+     });
++    s->contact_changed = false;
+ }
+ 
+ static const QemuInputHandler native_input_handler = {
+@@ -741,7 +823,7 @@
+     s->bootloader = false;
+     s->hid_address_selected = false;
+     s->hid_reset_pending = false;
+-    s->contact = s->input_dirty = false;
++    s->contact = s->input_dirty = s->contact_changed = false;
+     s->phone_buttons = 0;
+     s->report_pending = false;
+     s->report_head = s->report_count = 0;

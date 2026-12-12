@@ -1,0 +1,181 @@
+diff --git a/include/hw/input/hid.h b/include/hw/input/hid.h
+--- a/include/hw/input/hid.h
++++ b/include/hw/input/hid.h
+@@ -43,6 +43,7 @@
+     int32_t protocol;
+     uint8_t idle;
+     bool idle_pending;
++    bool preserve_contact;
+     QEMUTimer *idle_timer;
+     HIDEventFunc event;
+     QemuInputHandlerState *s;
+diff --git a/hw/input/hid.c b/hw/input/hid.c
+--- a/hw/input/hid.c
++++ b/hw/input/hid.c
+@@ -108,6 +108,52 @@ void hid_set_next_idle(HIDState *hs)
+     }
+ }
+ 
++/* The Windows Phone tablet may use all 16 slots, including the one
++ * normally reserved for staging the next report. */
++static void hid_tablet_stage(HIDState *hs)
++{
++    unsigned tail = hs->head + hs->n;
++    HIDPointerEvent *next = &hs->ptr.queue[tail & QUEUE_MASK];
++
++    *next = hs->ptr.queue[(tail - 1) & QUEUE_MASK];
++    next->dz = 0;
++}
++
++static void hid_tablet_make_room(HIDState *hs)
++{
++    unsigned first = 0, end = 0, count;
++
++    /*
++     * The first queued reports can finish a drag already being polled.
++     * Keep them through the first lift. Evict the next whole contact,
++     * without joining its neighbours or losing the newest release.
++     */
++    for (unsigned i = 0; i < hs->n; i++) {
++        if (!hs->ptr.queue[(hs->head + i) & QUEUE_MASK].buttons_state) {
++            if (first) {
++                end = i + 1;
++                break;
++            }
++            first = i + 1;
++        }
++    }
++    if (!end) {
++        /*
++         * Overlapping non-touch buttons can fill the ring without two
++         * lifts. Drop an intermediate report on the longer held side.
++         */
++        first = first <= hs->n / 2 ? first + 1 : 1;
++        end = first + 1;
++    }
++    count = end - first;
++    for (unsigned i = end; i < hs->n; i++) {
++        hs->ptr.queue[(hs->head + i - count) & QUEUE_MASK] =
++            hs->ptr.queue[(hs->head + i) & QUEUE_MASK];
++    }
++    hs->n -= count;
++    hid_tablet_stage(hs);
++}
++
+ static void hid_pointer_event(DeviceState *dev, QemuConsole *src,
+                               QemuInputEvent *evt)
+ {
+@@ -121,6 +167,9 @@ static void hid_pointer_event(DeviceState *dev, QemuConsole *src,
+     HIDState *hs = (HIDState *)dev;
+     HIDPointerEvent *e;
+ 
++    if (hs->preserve_contact && hs->n == QUEUE_LENGTH) {
++        hid_tablet_make_room(hs);
++    }
+     assert(hs->n < QUEUE_LENGTH);
+     e = &hs->ptr.queue[(hs->head + hs->n) & QUEUE_MASK];
+ 
+@@ -167,7 +216,8 @@ static void hid_pointer_sync(DeviceState *dev)
+     HIDPointerEvent *prev, *curr, *next;
+     bool event_compression = false;
+ 
+-    if (hs->n == QUEUE_LENGTH-1) {
++    if (hs->n == QUEUE_LENGTH ||
++        (!hs->preserve_contact && hs->n == QUEUE_LENGTH - 1)) {
+         /*
+          * Queue full.  We are losing information, but we at least
+          * keep track of most recent button state.
+@@ -187,7 +237,25 @@ static void hid_pointer_sync(DeviceState *dev)
+          * into one.
+          */
+         if (curr->buttons_state == prev->buttons_state) {
++            if (hs->preserve_contact && !curr->buttons_state && !curr->dz) {
++                /*
++                 * A hover before the next press is not a new location for
++                 * an unread lift. Keep it in the staging slot instead.
++                 */
++                return;
++            }
+             event_compression = true;
++            if (hs->preserve_contact && prev->buttons_state) {
++                /*
++                 * A queued press is the origin of a drag. Only replace a
++                 * move with another move. For n == 1 the preceding slot is
++                 * the last polled report (also used by hid_pointer_poll).
++                 */
++                unsigned before = (hs->head + hs->n - 2) & QUEUE_MASK;
++
++                event_compression = hs->ptr.queue[before].buttons_state ==
++                                    prev->buttons_state;
++            }
+         }
+     }
+ 
+@@ -204,6 +272,10 @@ static void hid_pointer_sync(DeviceState *dev)
+         }
+         prev->dz += curr->dz;
+         curr->dz = 0;
++    } else if (hs->n == QUEUE_LENGTH - 1) {
++        /* The next staging slot would alias the first unread report. */
++        hs->n++;
++        hs->event(hs);
+     } else {
+         /* prepare next (clear rel, copy abs + btns) */
+         if (hs->kind == HID_MOUSE) {
+@@ -351,6 +423,7 @@ void hid_pointer_activate(HIDState *hs)
+ 
+ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
+ {
++    bool was_full = hs->preserve_contact && hs->n == QUEUE_LENGTH;
+     int dx, dy, dz, l;
+     int index;
+     HIDPointerEvent *e;
+@@ -404,6 +477,14 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
+         break;
+ 
+     case HID_TABLET:
++        if (hs->preserve_contact) {
++            /*
++             * The 9513 tablet driver treats the top of the HID range as
++             * outside the panel. Keep the last row and column usable.
++             */
++            dx = MIN(dx, INPUT_EVENT_ABS_MAX - 1);
++            dy = MIN(dy, INPUT_EVENT_ABS_MAX - 1);
++        }
+         if (len > l) {
+             buf[l++] = e->buttons_state;
+         }
+@@ -428,6 +509,11 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
+         abort();
+     }
+ 
++    /* The last free slot doubled as a queued report. Only reuse the
++     * polled slot after copying all fields to the caller. */
++    if (was_full && hs->n < QUEUE_LENGTH) {
++        hid_tablet_stage(hs);
++    }
+     return l;
+ }
+ 
+@@ -549,8 +635,8 @@ static int hid_post_load(void *opaque, int version_id)
+ 
+     hid_set_next_idle(s);
+ 
+-    if (s->n == QUEUE_LENGTH && (s->kind == HID_TABLET ||
+-                                 s->kind == HID_MOUSE)) {
++    if (!s->preserve_contact && s->n == QUEUE_LENGTH &&
++        (s->kind == HID_TABLET || s->kind == HID_MOUSE)) {
+         /*
+          * Handle ptr device migration from old qemu with full queue.
+          *
+diff --git a/hw/usb/dev-hid.c b/hw/usb/dev-hid.c
+--- a/hw/usb/dev-hid.c
++++ b/hw/usb/dev-hid.c
+@@ -958,6 +958,7 @@
+ };
+ 
+ static const Property usb_tablet_properties[] = {
++        DEFINE_PROP_BOOL("windows-phone", USBHIDState, hid.preserve_contact, false),
+         DEFINE_PROP_BOOL("touchscreen", USBHIDState, touchscreen, false),
+         DEFINE_PROP_UINT16("touch-width-mm", USBHIDState, touch_width_mm, 100),
+         DEFINE_PROP_UINT16("touch-height-mm", USBHIDState, touch_height_mm, 100),

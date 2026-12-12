@@ -16,6 +16,16 @@ FIRMWARE = ROOT / "guest/firmware"
 IMAGES = ROOT / "guest/images"
 
 
+def tablet_device(qemu):
+    """Keep older navigation binaries usable until QEMU is rebuilt."""
+    tablet = "usb-tablet,id=pointer,port=2,msos-desc=off"
+    options = subprocess.run([qemu, "-device", "usb-tablet,help"], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT)
+    if b"windows-phone=" in options.stdout:
+        tablet += ",windows-phone=on"
+    return tablet
+
+
 def launch(args):
     wp81 = args.profile == "820-wp81"
     retail = args.profile in ("820", "820-wp81")
@@ -39,7 +49,9 @@ def launch(args):
         disk = IMAGES / "lumia820-stock.raw"
         image_format = "raw"
         overlay = RUNTIME / "lumia820-configured.qcow2"
-        ssdt = FIRMWARE / "rm825-9903-qcdx-input.aml"
+        ssdt = FIRMWARE / "rm825-9903-qcdx-panel.aml"
+        if not ssdt.is_file():
+            ssdt = FIRMWARE / "rm825-9903-qcdx-input.aml"
         title = "Lumia 820 — WP8 Retail 9903"
         clock = "2012-11-08T12:00:00"
     else:
@@ -101,7 +113,9 @@ def launch(args):
         command += ["-global", f"qcom-mdp4-probe.gpu-chip-id={chip_id}"]
         for prop in ("hid-over-i2c=on", "x-offset=0", "y-offset=0", "invert-y=off"):
             command += ["-global", f"qcom-msm8660-input.{prop}"]
-        if configured and not wp81:
+        # Use the host-paced virtual clock for interactive drags. Keep the
+        # configured 9903 headless clock in sync with the XAP installer.
+        if configured and not wp81 and args.headless:
             command += ["-icount", "shift=2"]
         # Cyan's first boot writes the post-flash marker and resets the VM.
         if not wp81:
@@ -110,7 +124,7 @@ def launch(args):
     else:
         command += ["-global", "qcom-mdp4-probe.upload-endian-workaround=on",
                     "-device", "usb-kbd,id=kbd,port=1,msos-desc=off,windows-phone=on",
-                    "-device", "usb-tablet,id=pointer,port=2,msos-desc=off",
+                    "-device", tablet_device(qemu),
                     "-netdev", "user,id=lan,ipv6=off,restrict=on",
                     "-device", "usb-ax88772,id=axnet,netdev=lan,port=3,mac=52:54:00:88:77:70",
                     "-action", "reboot=shutdown,shutdown=poweroff"]
@@ -135,6 +149,8 @@ def launch(args):
         if retail or configured:
             env["WP8_COCOA_NAVIGATION"] = "retail" if retail else "1"
             print("窗口底部从左到右为返回（Esc）、开始（F2）、搜索（F3）。", flush=True)
+        if retail:
+            print("F12 模拟电源键。自动熄屏后轻点亮屏，松手后再上滑解锁。", flush=True)
     with (run / "qemu.log").open("w") as log:
         os.dup2(log.fileno(), 2)
         os.execve(qemu, command, env)
