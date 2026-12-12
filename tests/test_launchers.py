@@ -1,11 +1,13 @@
 """Exercise the public launch commands without guest firmware or a window."""
 # SPDX-License-Identifier: GPL-2.0-or-later
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -82,6 +84,7 @@ class LauncherTests(unittest.TestCase):
         qemu, navigation, fmt, base = self.session(entry, "sd.qcow2")
         self.assertEqual((fmt, base.name, navigation), ("vpc", "8070-M.vhd", None))
         self.assertIn("cocoa,show-cursor=on", qemu)
+        self.assertFalse(any("gpu-chip-id" in arg for arg in qemu))
         overlay = self.root / "runtime/wp8-9513-navigation-keys.qcow2"
         overlay.touch()
         _, navigation, fmt, base = self.session(entry, "sd.qcow2")
@@ -90,6 +93,20 @@ class LauncherTests(unittest.TestCase):
         qemu, _, fmt, _ = self.session("qcdx-9513-metal.command", "sd.qcow2", "--fresh", "--headless")
         self.assertEqual((fmt, qemu[qemu.index("-display") + 1]), ("vpc", "none"))
         self.assertIn("qcom-mdp4-probe.metal=on", qemu)
+
+    def test_sd_dma_defaults_and_profile_overrides(self):
+        self.install_wp8_fixtures()
+        with patch.dict(os.environ):
+            for key in ("WP8_SD_DMA", "WP8_RETAIL_SD_DMA"):
+                os.environ.pop(key, None)
+            for entry, image, key in (("qcdx-9513.command", "sd.qcow2", "WP8_SD_DMA"),
+                                      ("lumia820.command", "disk.qcow2", "WP8_RETAIL_SD_DMA")):
+                with self.subTest(entry=entry):
+                    qemu, *_ = self.session(entry, image)
+                    self.assertIn("winrt-sdhci-dma=on", qemu[qemu.index("-M") + 1].split(","))
+                    os.environ[key] = "off"
+                    qemu, *_ = self.session(entry, image)
+                    self.assertIn("winrt-sdhci-dma=off", qemu[qemu.index("-M") + 1].split(","))
 
     def test_820_stock_and_configured_disks(self):
         self.install_wp8_fixtures()

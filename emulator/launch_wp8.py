@@ -68,7 +68,7 @@ def launch(args):
     subprocess.run([qemu_img, "create", "-q", "-f", "qcow2", "-F", image_format,
                     "-b", disk, disk_copy], check=True)
     shutil.copyfile(nvram, run / "nvram.fd")
-    dma = os.environ.get("WP8_RETAIL_SD_DMA", "off") if retail else "off"
+    dma = os.environ.get("WP8_RETAIL_SD_DMA", "on") if retail else os.environ.get("WP8_SD_DMA", "on")
     machine = ("virt,winrt=on,highmem=off,gic-version=2,spcr=off,winrt-sp804=off,"
                f"winrt-qcom-timer=on,winrt-qfprom-probe=on,winrt-sdhci-dma={dma},"
                f"winrt-qcdx-probe=on,winrt-qcdx-ssdt={ssdt}")

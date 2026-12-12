@@ -1,8 +1,8 @@
 diff --git a/ui/cocoa.m b/ui/cocoa.m
-index 47bc408..02e46ac 100644
+index 47bc408..d7a7651 100644
 --- a/ui/cocoa.m
 +++ b/ui/cocoa.m
-@@ -102,7 +102,123 @@ static void cocoa_switch(DisplayChangeListener *dcl,
+@@ -102,7 +102,132 @@ static void cocoa_switch(DisplayChangeListener *dcl,
  static const char *pending_display_id;
  static bool phone_navigation;
  static bool retail_phone_navigation;
@@ -17,8 +17,10 @@ index 47bc408..02e46ac 100644
 +    bool has_pos;
 +    bool has_btn;
 +    bool release_all;
++    bool has_key;
 +    bool down;
 +    InputButton button;
++    unsigned int linux_key;
 +    int x;
 +    int y;
 +    int w;
@@ -60,6 +62,12 @@ index 47bc408..02e46ac 100644
 +    for (unsigned i = 0; i < count; i++) {
 +        const CocoaPointerEvent *ev = &batch[i];
 +
++        if (ev->has_key) {
++            qemu_input_event_send_key_linux(NULL, ev->linux_key, true);
++            qemu_input_event_send_key_delay(50);
++            qemu_input_event_send_key_linux(NULL, ev->linux_key, false);
++            continue;
++        }
 +        if (ev->release_all) {
 +            qemu_input_queue_btn(dcl.con, INPUT_BUTTON_LEFT, false);
 +            qemu_input_queue_btn(dcl.con, INPUT_BUTTON_RIGHT, false);
@@ -89,12 +97,13 @@ index 47bc408..02e46ac 100644
 +        return;
 +    }
 +    qemu_mutex_lock(&cocoa_input_lock);
-+    if (!ev->has_btn && !ev->release_all && cocoa_input_count > 0) {
++    if (!ev->has_btn && !ev->release_all && !ev->has_key && cocoa_input_count > 0) {
 +        unsigned tail = (cocoa_input_head + cocoa_input_count - 1) %
 +                        COCOA_INPUT_QUEUE_SIZE;
 +        CocoaPointerEvent *last = &cocoa_input_queue[tail];
 +
-+        if (!last->has_btn && !last->release_all && last->is_abs == ev->is_abs) {
++        if (!last->has_btn && !last->release_all && !last->has_key &&
++            last->is_abs == ev->is_abs) {
 +            if (ev->is_abs) {
 +                last->x = ev->x;
 +                last->y = ev->y;
@@ -126,7 +135,7 @@ index 47bc408..02e46ac 100644
  
  static CGInterpolationQuality zoom_interpolation = kCGInterpolationNone;
  static NSTextField *pauseLabel;
-@@ -607,8 +723,11 @@ - (void) updateUIInfoLocked
+@@ -607,8 +732,11 @@ - (void) updateUIInfoLocked
              CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(displayLink);
              CVDisplayLinkRelease(displayLink);
              if (!(period.flags & kCVTimeIsIndefinite)) {
@@ -140,7 +149,36 @@ index 47bc408..02e46ac 100644
                  info.refresh_rate = (int64_t)1000 * period.timeScale / period.timeValue;
              }
          }
-@@ -826,12 +945,18 @@ - (void)pressPhoneKey:(unsigned int)key
+@@ -777,10 +905,17 @@ - (void)pressPhoneKey:(unsigned int)key
+ {
+     ++phoneAction;
+     NSUInteger request = phoneAction;
++    if (retail_phone_navigation) {
++        CocoaPointerEvent ev = {
++            .has_key = true,
++            .linux_key = key,
++        };
++        cocoa_input_push(&ev);
++        return;
++    }
+     __block int targetX = -1;
+     with_bql(^{
+-        pixman_image_t *image = retail_phone_navigation ? NULL :
+-                                phone_surface_locked();
++        pixman_image_t *image = phone_surface_locked();
+         if (image && key == KEY_F2 && phone_arrow_x(image, true) >= 0) {
+             return;
+         }
+@@ -792,7 +927,7 @@ - (void)pressPhoneKey:(unsigned int)key
+             return;
+         }
+         qemu_input_event_send_key_linux(NULL, key, true);
+-        qemu_input_event_send_key_delay(100);
++        qemu_input_event_send_key_delay(50);
+         qemu_input_event_send_key_linux(NULL, key, false);
+     });
+     if (targetX < 0) {
+@@ -826,12 +961,18 @@ - (void)pressPhoneKey:(unsigned int)key
  
  - (bool) handleEvent:(NSEvent *)event
  {
@@ -161,7 +199,7 @@ index 47bc408..02e46ac 100644
                  [self pressPhoneKey:key];
              }
              return true;
-@@ -1073,6 +1198,32 @@ - (bool) handleEventLocked:(NSEvent *)event
+@@ -1073,6 +1214,32 @@ - (bool) handleEventLocked:(NSEvent *)event
      }
  }
  
@@ -194,7 +232,7 @@ index 47bc408..02e46ac 100644
  - (void) handleMouseEvent:(NSEvent *)event button:(InputButton)button down:(bool)down
  {
      if (phone_navigation && down) {
-@@ -1086,11 +1237,7 @@ - (void) handleMouseEvent:(NSEvent *)event button:(InputButton)button down:(bool
+@@ -1086,11 +1253,7 @@ - (void) handleMouseEvent:(NSEvent *)event button:(InputButton)button down:(bool
          return;
      }
  
@@ -207,7 +245,7 @@ index 47bc408..02e46ac 100644
  }
  
  - (void) handleMouseEvent:(NSEvent *)event
-@@ -1099,20 +1246,7 @@ - (void) handleMouseEvent:(NSEvent *)event
+@@ -1099,20 +1262,7 @@ - (void) handleMouseEvent:(NSEvent *)event
          return;
      }
  
@@ -229,7 +267,7 @@ index 47bc408..02e46ac 100644
  }
  
  - (void) mouseExited:(NSEvent *)event
-@@ -1131,6 +1265,9 @@ - (void) mouseEntered:(NSEvent *)event
+@@ -1131,6 +1281,9 @@ - (void) mouseEntered:(NSEvent *)event
  
  - (void) mouseMoved:(NSEvent *)event
  {
@@ -239,7 +277,7 @@ index 47bc408..02e46ac 100644
      [self handleMouseEvent:event];
  }
  
-@@ -1246,11 +1383,8 @@ - (void) raiseAllKeys
+@@ -1246,11 +1399,8 @@ - (void) raiseAllKeys
  
  - (void) raiseAllButtons
  {
@@ -253,7 +291,7 @@ index 47bc408..02e46ac 100644
  }
  @end
  
-@@ -1457,6 +1591,7 @@ - (void)applicationDidFinishLaunching: (NSNotification *) note
+@@ -1457,6 +1607,7 @@ - (void)applicationDidFinishLaunching: (NSNotification *) note
  {
      COCOA_DEBUG("QemuCocoaAppController: applicationDidFinishLaunching\n");
      allow_events = true;
@@ -261,7 +299,7 @@ index 47bc408..02e46ac 100644
  }
  
  - (void)applicationWillTerminate:(NSNotification *)aNotification
-@@ -2153,12 +2288,60 @@ static int cocoa_main(void)
+@@ -2153,12 +2304,60 @@ static int cocoa_main(void)
  static void cocoa_update(DisplayChangeListener *dcl,
                           int x, int y, int w, int h)
  {
@@ -326,7 +364,7 @@ index 47bc408..02e46ac 100644
  }
  
  static void cocoa_switch(DisplayChangeListener *dcl,
-@@ -2198,15 +2381,19 @@ static void cocoa_refresh(DisplayChangeListener *dcl)
+@@ -2198,15 +2397,19 @@ static void cocoa_refresh(DisplayChangeListener *dcl)
      }
      qemu_console_hw_update(dcl->con);
  
@@ -354,7 +392,7 @@ index 47bc408..02e46ac 100644
      }
  
      [pool release];
-@@ -2236,6 +2423,11 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
+@@ -2236,6 +2439,11 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
      const char *navigation = g_getenv("WP8_COCOA_NAVIGATION");
      retail_phone_navigation = g_strcmp0(navigation, "retail") == 0;
      phone_navigation = retail_phone_navigation || g_strcmp0(navigation, "1") == 0;
@@ -366,7 +404,7 @@ index 47bc408..02e46ac 100644
  
      // Pull this console process up to being a fully-fledged graphical
      // app with a menubar and Dock icon
-@@ -2313,6 +2505,16 @@ static void cocoa_display_cleanup(void)
+@@ -2313,6 +2521,16 @@ static void cocoa_display_cleanup(void)
      }
  
      qemu_console_unregister_listener(&dcl);

@@ -1,0 +1,44 @@
+diff --git a/include/qemu/osdep.h b/include/qemu/osdep.h
+index 1ec5b42..55f08e9 100644
+--- a/include/qemu/osdep.h
++++ b/include/qemu/osdep.h
+@@ -845,14 +845,22 @@ size_t qemu_get_host_physmem(void);
+  * for the current thread.
+  */
+ #ifdef __APPLE__
++extern __thread int qemu_jit_write_protect_state;
++
+ static inline void qemu_thread_jit_execute(void)
+ {
+-    pthread_jit_write_protect_np(true);
++    if (qemu_jit_write_protect_state != 1) {
++        pthread_jit_write_protect_np(true);
++        qemu_jit_write_protect_state = 1;
++    }
+ }
+ 
+ static inline void qemu_thread_jit_write(void)
+ {
+-    pthread_jit_write_protect_np(false);
++    if (qemu_jit_write_protect_state != 2) {
++        pthread_jit_write_protect_np(false);
++        qemu_jit_write_protect_state = 2;
++    }
+ }
+ #else
+ static inline void qemu_thread_jit_write(void) {}
+diff --git a/util/osdep.c b/util/osdep.c
+index 4a8b8b5..e6fdd6f 100644
+--- a/util/osdep.c
++++ b/util/osdep.c
+@@ -31,6 +31,10 @@
+ #include "qemu/hw-version.h"
+ #include "monitor/monitor.h"
+ 
++#ifdef __APPLE__
++__thread int qemu_jit_write_protect_state;
++#endif
++
+ int socket_set_cork(int fd, int v)
+ {
+ #if defined(SOL_TCP) && defined(TCP_CORK)

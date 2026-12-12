@@ -1,0 +1,176 @@
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index 2cb2c29..a9231b5 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -140,6 +140,20 @@ typedef struct QEMU_PACKED {
+ QEMU_BUILD_BUG_MSG(sizeof(RPMBDataFrame) != 512,
+                    "invalid RPMBDataFrame size");
+ 
++#define SD_READ_CACHE_CHUNK_SHIFT 16
++#define SD_READ_CACHE_CHUNK_SIZE  (1U << SD_READ_CACHE_CHUNK_SHIFT)
++#define SD_READ_CACHE_SLOTS       256
++
++typedef struct SDReadCacheSlot {
++    uint64_t base;
++    uint32_t valid_len;
++    uint8_t data[SD_READ_CACHE_CHUNK_SIZE];
++} SDReadCacheSlot;
++
++typedef struct SDReadCache {
++    SDReadCacheSlot slots[SD_READ_CACHE_SLOTS];
++} SDReadCache;
++
+ struct SDState {
+     DeviceState parent_obj;
+ 
+@@ -206,9 +220,11 @@ struct SDState {
+     uint8_t dat_lines;
+     bool cmd_line;
+     char *preset_auth_key;
++    SDReadCache *read_cache;
+ };
+ 
+ static void sd_realize(DeviceState *dev, Error **errp);
++static void sd_read_cache_invalidate_all(SDState *sd);
+ 
+ static const SDProto sd_proto_spi;
+ static const SDProto sd_proto_emmc;
+@@ -956,6 +972,7 @@ static void sd_reset(DeviceState *dev)
+     sd->dat_lines = 0xf;
+     sd->cmd_line = true;
+     sd->multi_blk_cnt = 0;
++    sd_read_cache_invalidate_all(sd);
+ }
+ 
+ static bool sd_get_inserted(SDState *sd)
+@@ -1113,20 +1130,106 @@ static const VMStateDescription sd_vmstate = {
+     },
+ };
+ 
++static inline unsigned sd_read_cache_index(uint64_t chunk_base)
++{
++    uint64_t chunk = chunk_base >> SD_READ_CACHE_CHUNK_SHIFT;
++    return (unsigned)((chunk ^ (chunk >> 8)) & (SD_READ_CACHE_SLOTS - 1));
++}
++
++static void sd_read_cache_invalidate_all(SDState *sd)
++{
++    if (!sd->read_cache) {
++        return;
++    }
++    for (unsigned i = 0; i < SD_READ_CACHE_SLOTS; i++) {
++        sd->read_cache->slots[i].valid_len = 0;
++    }
++}
++
++static void sd_read_cache_update_or_invalidate(SDState *sd, uint64_t addr,
++                                               const uint8_t *buf,
++                                               uint32_t len, bool write_ok)
++{
++    uint64_t end;
++    uint64_t chunk_base;
++
++    if (!sd->read_cache || !len) {
++        return;
++    }
++    end = addr + len;
++    chunk_base = addr & ~(uint64_t)(SD_READ_CACHE_CHUNK_SIZE - 1);
++    while (chunk_base < end) {
++        SDReadCacheSlot *slot =
++            &sd->read_cache->slots[sd_read_cache_index(chunk_base)];
++        if (slot->valid_len && slot->base == chunk_base) {
++            uint64_t start = MAX(addr, chunk_base);
++            uint64_t stop = MIN(end, chunk_base + slot->valid_len);
++            if (write_ok && buf && stop > start &&
++                end <= chunk_base + slot->valid_len) {
++                memcpy(slot->data + (start - chunk_base),
++                       buf + (start - addr), stop - start);
++            } else {
++                slot->valid_len = 0;
++            }
++        }
++        chunk_base += SD_READ_CACHE_CHUNK_SIZE;
++    }
++}
++
+ static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
+ {
+     trace_sdcard_read_block(addr, len);
+     addr += sd_part_offset(sd);
+-    if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
++    if (!sd->blk) {
++        fprintf(stderr, "sd_blk_read: read error on host side\n");
++        return;
++    }
++    if (len > 0 && len <= SD_READ_CACHE_CHUNK_SIZE) {
++        uint64_t chunk_base = addr & ~(uint64_t)(SD_READ_CACHE_CHUNK_SIZE - 1);
++        uint32_t offset = (uint32_t)(addr - chunk_base);
++
++        if (offset + len <= SD_READ_CACHE_CHUNK_SIZE) {
++            SDReadCacheSlot *slot;
++
++            if (!sd->read_cache) {
++                sd->read_cache = g_new0(SDReadCache, 1);
++            }
++            slot = &sd->read_cache->slots[sd_read_cache_index(chunk_base)];
++            if (slot->valid_len >= offset + len && slot->base == chunk_base) {
++                memcpy(sd->data, slot->data + offset, len);
++                return;
++            }
++            int64_t total_len = blk_getlength(sd->blk);
++            if (total_len > 0 && chunk_base < (uint64_t)total_len) {
++                uint32_t fetch_len = (uint32_t)MIN(
++                    (uint64_t)SD_READ_CACHE_CHUNK_SIZE,
++                    (uint64_t)total_len - chunk_base);
++                if (fetch_len >= offset + len &&
++                    blk_pread(sd->blk, chunk_base, fetch_len,
++                              slot->data, 0) >= 0) {
++                    slot->base = chunk_base;
++                    slot->valid_len = fetch_len;
++                    memcpy(sd->data, slot->data + offset, len);
++                    return;
++                }
++                slot->valid_len = 0;
++            }
++        }
++    }
++    if (blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
+         fprintf(stderr, "sd_blk_read: read error on host side\n");
+     }
+ }
+ 
+ static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
+ {
++    bool ok;
++
+     trace_sdcard_write_block(addr, len);
+     addr += sd_part_offset(sd);
+-    if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
++    ok = sd->blk && blk_pwrite(sd->blk, addr, len, sd->data, 0) >= 0;
++    sd_read_cache_update_or_invalidate(sd, addr, sd->data, len, ok);
++    if (!ok) {
+         fprintf(stderr, "sd_blk_write: write error on host side\n");
+     }
+ }
+@@ -1293,9 +1396,13 @@ static void emmc_rpmb_blk_write(SDState *sd, uint64_t addr, uint32_t len)
+         sd->rpmb.result.address = frame->address;
+         addr = lduw_be_p(&frame->address) * RPMB_DATA_LEN + sd_part_offset(sd);
+         if (blk_pwrite(sd->blk, addr, RPMB_DATA_LEN, frame->data, 0) < 0) {
++            sd_read_cache_update_or_invalidate(sd, addr, NULL, RPMB_DATA_LEN,
++                                               false);
+             error_report("sd_blk_write: write error on host side");
+             stw_be_p(&sd->rpmb.result.result, RPMB_RESULT_WRITE_FAILURE);
+         } else {
++            sd_read_cache_update_or_invalidate(sd, addr, frame->data,
++                                               RPMB_DATA_LEN, true);
+             sd->rpmb.write_counter++;
+         }
+         stl_be_p(&sd->rpmb.result.write_counter, sd->rpmb.write_counter);
+@@ -3067,6 +3174,7 @@ static void sd_instance_finalize(Object *obj)
+ {
+     SDState *sd = SDMMC_COMMON(obj);
+ 
++    g_free(sd->read_cache);
+     timer_free(sd->ocr_power_timer);
+ }
+ 
