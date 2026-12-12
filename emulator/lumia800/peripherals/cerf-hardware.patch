@@ -448,3 +448,125 @@ index 84ddc78..2df7b81 100644
      void MonitorWakeSources(const SourceSet& sources);
  
      uint32_t ReadReg (uint32_t off);
+diff --git a/src/socs/adreno_a2xx_pixel_fences.cpp b/src/socs/adreno_a2xx_pixel_fences.cpp
+index 31e283d..3ef76d8 100644
+--- a/src/socs/adreno_a2xx_pixel_fences.cpp
++++ b/src/socs/adreno_a2xx_pixel_fences.cpp
+@@ -33,8 +33,9 @@ void AdrenoA2xxPixelFences::CollectTarget(const AdrenoA2xxPrimitiveJob& job, con
+                                           std::vector<GuestPageFences::Range>& reads) {
+     if ((t.gmem && !t.resolve) || t.depth_only) return;
+     if (t.tiled) {
++        const uint32_t extra_tile_rows = (uint32_t(t.right - 1) + t.offset_x) / t.target_pitch;
+         const AdrenoA2xxByteRange rows = AdrenoA2xxTiledRows(t.target_base, t.target_pitch, t.bytes,
+-                                                             uint32_t(t.top), uint32_t(t.bottom));
++            uint32_t(t.top) + t.offset_y, uint32_t(t.bottom) + t.offset_y + extra_tile_rows * 32u);
+         memory_->CollectPages(rows.begin, rows.end - rows.begin, true, job.mmu, writes, reads);
+         return;
+     }
+diff --git a/src/socs/adreno_a2xx_raster.cpp b/src/socs/adreno_a2xx_raster.cpp
+index 652a626..3590a26 100644
+--- a/src/socs/adreno_a2xx_raster.cpp
++++ b/src/socs/adreno_a2xx_raster.cpp
+@@ -271,7 +271,8 @@ void AdrenoA2xxRaster::SetupTriangle(const AdrenoA2xxTriangle& vertices, const A
+         AdrenoA2xxGmemLayout::RowsOverlap(base,color_gmem,clear_base,clear_gmem,uint32_t(top),uint32_t(bottom)))
+         fail("depth clear overlapping its resolve source",copy.DepthBase());
+     AdrenoA2xxTriangleJob& t = job.triangles.emplace_back();
+-    if (!tiled && !(gmem && !resolve)) t.target = emu_.Get<AdrenoA2xxMemory>().UntranslatedWrite(target_base,
++    const bool target_tiled = resolve ? copy.DestTiled() : tiled;
++    if (!target_tiled && !(gmem && !resolve)) t.target = emu_.Get<AdrenoA2xxMemory>().UntranslatedWrite(target_base,
+         (uint64_t(bottom-1+offset_y)*target_pitch+right+offset_x)*bytes,job.mmu);
+     const bool needs_weights = !(resolve || depth_only) || !constant_depth;
+     for (unsigned i = 0; i < 3u; ++i) t.varyings[i] = Varyings(*vertices[i]);
+@@ -315,7 +316,7 @@ void AdrenoA2xxRaster::SetupTriangle(const AdrenoA2xxTriangle& vertices, const A
+     t.depth_only = depth_only;
+     t.blend = blend;
+     t.gmem = gmem;
+-    t.tiled = tiled;
++    t.tiled = target_tiled;
+     t.depth_enabled = depth_enabled;
+     t.constant_depth = constant_depth;
+     t.needs_weights = needs_weights;
+diff --git a/src/socs/adreno_a2xx_resolve.cpp b/src/socs/adreno_a2xx_resolve.cpp
+index fa2eb5a..fb68bd0 100644
+--- a/src/socs/adreno_a2xx_resolve.cpp
++++ b/src/socs/adreno_a2xx_resolve.cpp
+@@ -1,6 +1,7 @@
+ #include "adreno_a2xx_resolve.h"
+ #include "adreno_a2xx_dither.h"
+ #include "adreno_a2xx_socs.h"
++#include "adreno_a2xx_tiling.h"
+ #include <cerfcore/boards/board_context.h>
+ #include <cerfcore/core/byte_order.h>
+ #include <cerfcore/core/cerf_emulator.h>
+@@ -76,17 +77,28 @@ void AdrenoA2xxResolve::Clear(const Rows& rows, AdrenoA2xxPixelWrites& out, uint
+ 
+ void AdrenoA2xxResolve::Row(const Rows& rows, AdrenoA2xxPixelWrites& out, AdrenoA2xxPageCache& targets,
+                             int y, int xl, int xr) {
+-    const uint64_t row = uint64_t(y+rows.offset_y)*rows.target_pitch+rows.offset_x;
+     const uint32_t clear_bytes = rows.copy->DepthBytes();
+     const uint32_t bytes = rows.bytes;
++    const bool tiled = rows.copy->DestTiled();
++    const uint32_t dest_y = uint32_t(y) + rows.offset_y;
++    auto address_at = [&](int x) {
++        const uint32_t dest_x = uint32_t(x) + rows.offset_x;
++        if (tiled) return AdrenoA2xxTiledAddress(rows.target_base, rows.target_pitch, bytes, dest_x, dest_y);
++        return rows.target_base + (uint64_t(dest_y) * rows.target_pitch + dest_x) * bytes;
++    };
+     for (int x = xl; x < xr;) {
+-        const int run = (std::min)(xr - x, int(rows.source_layout->RunPixels(uint32_t(x))));
++        int run = (std::min)(xr - x, int(rows.source_layout->RunPixels(uint32_t(x))));
++        if (tiled) {
++            // Adjacent pixels are contiguous within each 16-byte group of a tiled row.
++            const uint32_t byte_in_group = ((uint32_t(x) + rows.offset_x) * bytes) & 15u;
++            run = (std::min)(run, int((16u - byte_in_group) / bytes));
++        }
+         const uint8_t* from = rows.source+rows.source_layout->Offset(uint32_t(x),uint32_t(y));
+         uint8_t* cleared = rows.clear ? rows.clear+rows.clear_layout->Offset(uint32_t(x),uint32_t(y)) : nullptr;
+-        const uint64_t address = (row+uint64_t(x))*bytes;
++        const uint64_t address = address_at(x);
+         const uint32_t run_bytes = uint32_t(run)*bytes;
+-        uint8_t* destination = rows.target ? rows.target+address :
+-            memory_->CachedWrite(targets,uint64_t(rows.target_base)+address,run_bytes,*rows.mmu);
++        uint8_t* destination = rows.target ? rows.target + (address - rows.target_base) :
++            memory_->CachedWrite(targets,address,run_bytes,*rows.mmu);
+         const bool clear_disjoint = cleared == nullptr || rows.defer_clears ||
+             cleared + size_t(run)*clear_bytes <= from || from + run_bytes <= cleared;
+         if (destination && clear_disjoint) {
+@@ -104,10 +116,10 @@ void AdrenoA2xxResolve::Row(const Rows& rows, AdrenoA2xxPixelWrites& out, Adreno
+                 Clear(rows,out,cleared);
+                 cleared += clear_bytes;
+             }
+-            const uint64_t pixel_address = (row+uint64_t(x))*bytes;
++            const uint64_t pixel_address = address_at(x);
+             AdrenoA2xxSpan span;
+-            uint8_t* const pixel_destination = rows.target ? rows.target+pixel_address :
+-                memory_->CachedOrSpanWrite(targets,uint64_t(rows.target_base)+pixel_address,bytes,*rows.mmu,span);
++            uint8_t* const pixel_destination = rows.target ? rows.target + (pixel_address - rows.target_base) :
++                memory_->CachedOrSpanWrite(targets,pixel_address,bytes,*rows.mmu,span);
+             Pixel(rows,source.data(),pixel_destination);
+             ++out.written;
+         }
+diff --git a/src/socs/adreno_a2xx_resolve_copy.cpp b/src/socs/adreno_a2xx_resolve_copy.cpp
+index 0d3515e..b3c2440 100644
+--- a/src/socs/adreno_a2xx_resolve_copy.cpp
++++ b/src/socs/adreno_a2xx_resolve_copy.cpp
+@@ -27,7 +27,6 @@ AdrenoA2xxResolveCopy::Fault AdrenoA2xxResolveCopy::Check() const {
+         return {"resolve 16-bit depth clear mask", control_};
+     if (ClearsDepth() && clear_mask == 0u) return {"resolve depth clear without a byte mask", control_};
+     if (dest_info_ & 7u) return {"resolve destination endian", dest_info_};
+-    if (!(dest_info_ & 8u)) return {"resolve tiled destination", dest_info_};
+     if (((dest_info_ >> 4) & 15u) != (source_info_ & 15u)) return {"resolve format conversion", dest_info_};
+     if (((dest_info_ >> 8) & 3u) > 1u) return {"resolve destination swap", dest_info_};
+     if (((source_info_ >> 9) & 3u) > 1u) return {"resolve source swap", source_info_};
+diff --git a/src/socs/adreno_a2xx_resolve_copy.h b/src/socs/adreno_a2xx_resolve_copy.h
+index 70680c2..fcf0045 100644
+--- a/src/socs/adreno_a2xx_resolve_copy.h
++++ b/src/socs/adreno_a2xx_resolve_copy.h
+@@ -15,6 +15,7 @@ public:
+ 
+     uint32_t DestBase() const { return dest_base_; }
+     uint32_t DestPitch() const { return dest_pitch_ * 32u; }
++    bool     DestTiled() const { return (dest_info_ & 8u) == 0u; }
+     uint32_t DestColorInfo() const { return (dest_info_ & 0x300u) << 1; }
+     uint32_t ColorMask() const { return (dest_info_ >> 14) & 15u; }
+     uint32_t OffsetX() const { return dest_offset_ & 8191u; }
