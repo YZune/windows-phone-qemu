@@ -30,6 +30,14 @@ cmake --build "$work/obj"
 cmake --install "$work/obj" --prefix "$repo/runtime/wp7-lumia800-peripherals"
 ```
 
+Two optional tests in the same build directory run without a ROM. The touch test checks a drag that ends before the first payload read, consecutive taps, interleaved contacts and a saturated queue. The graphics test compares the display helper’s row conversions and triangle spans with per-pixel results. It covers cropped rows, channel order, alpha and shared edges.
+
+```sh
+cmake --build "$work/obj" --target maxtouch-test lumia800-graphics-test
+"$work/obj/maxtouch-test"
+"$work/obj/lumia800-graphics-test"
+```
+
 Keep `cerf-peripherals` and `db.json` from the same build together. The launcher links each session’s data directory to this installation. The Cocoa window shows the CERF credit under **QEMU → About QEMU**.
 
 ## Prepare and launch one firmware version
@@ -61,7 +69,11 @@ On an Apple M5 Max, a first Tango boot with a fresh eMMC took about two and a ha
 
 ## Controls and saved sessions
 
-Click or drag on the screen. **Esc** goes back, **F2** or **Home** opens Start, **F3** sends Search, and **F12** presses the power button to sleep or wake the phone.
+Click or drag on the screen. A two-finger trackpad swipe moves one simulated contact. **Esc** goes back, **F2** or **Home** opens Start, **F3** sends Search, and **F12** presses the power button. If the display is asleep, tap once to wake it, then lift and swipe up. The phone ignores the rest of the wake gesture. Rebuild both QEMU and the external peripherals when upgrading an older installation.
+
+While the screen is on, a pending touch interrupt can wake an idle CPU. If the phone is slow to read the controller during a drag, the controller keeps the press, motion and release separate so the phone can still tell a drag from a tap.
+
+When reopening an existing eMMC image in a window, both 7.5 and 7.8 use `--icount-shift 3`. This gives the guest more CPU instructions between display ticks during a drag. Creating a new eMMC image and running headless still use `--icount-shift 4`. Pass the option explicitly to override the default.
 
 Each launcher reopens and locks its own eMMC directory so only one session uses it at a time: version 7.8 uses `runs/wp7-lumia800-retail/` and Tango uses `runs/wp7-lumia800-retail-8773/`. Add `--fresh` to try first-time setup or run a parallel session on a separate disk, or `--headless` to drive the session over QMP. This headless example saves screenshots at 5 and 30 seconds and then exits. [QMP screen capture and input](build.md#start-a-guest-and-inspect-its-screen)
 

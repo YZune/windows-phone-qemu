@@ -18,11 +18,13 @@ python3.12 emulator/lumia820/unpack_ffu.py \
   downloads/RM825_1232.2109.1242.1001_RETAIL_apac_hong_kong_280_01_99634_prd_signed.ffu \
   guest/images/lumia820-stock.raw
 python3.12 emulator/lumia820/prepare_ssdt.py guest/images/lumia820-stock.raw \
-  guest/firmware/rm825-9903-qcdx-input.aml
+  guest/firmware/rm825-9903-qcdx-panel.aml
 ./launchers/lumia820.command --fresh
 ```
 
-用 iASL `20260408` 生成的 AML，其 SHA-256 为 `1569ec826a1806641201d6709191be6d19aacc707da668f9cac71f449aa805bd`。
+用 iASL `20260408` 生成的 AML，其 SHA-256 为 `b3a68604039f57001d9c12936f12065fe183c23edbd6063527f17d720986ca1e`。
+
+已有原始磁盘时，重新构建 QEMU 后只需执行上面的 `prepare_ssdt.py` 命令。新表让主显示控制器保持供电，手机仍能正常熄屏和锁屏。启动器和 XAP 安装器优先使用新表。只装有旧版 `rm825-9903-qcdx-input.aml` 时仍可启动，但测试中使用旧表第二次唤醒失败。Cyan 使用自己的表。
 
 ## 启动已配置的磁盘与操作方式
 
@@ -34,7 +36,11 @@ python3.12 emulator/lumia820/prepare_ssdt.py guest/images/lumia820-stock.raw \
 ./launchers/lumia820.command
 ```
 
-用鼠标点击或拖动 `480 × 800` 的模拟触屏。`--fresh` 和已配置会话的 Cocoa 窗口均显示三枚导航键，按键由客体内置的 HID-over-I²C 驱动处理。**Esc** 返回，**F2** 打开开始页，**F3** 打开搜索页。
+在 `480 × 800` 的模拟触屏上点击、拖动，或用触控板双指滑动。`--fresh` 和已配置会话的 Cocoa 窗口均显示三枚导航键，按键由客体内置的 HID-over-I²C 驱动处理。**Esc** 返回，**F2** 打开开始页，**F3** 打开搜索页。
+
+两个零售版都可用 **F12**（或 **Fn+F12**）模拟电源键。自动熄屏后的第一次触摸只用来唤醒手机。松手并等锁屏画面出现后，再上滑解锁。在使用新显示表的已配置 9903 磁盘上，连续三次自动熄屏后都能唤醒并解锁。
+
+在窗口模式下，两个版本的虚拟时钟都跟随主机时间。对已配置的 9903 磁盘，`--headless` 和 XAP 安装器仍使用 `-icount shift=2`。
 
 每次启动都会在 `runs/` 下创建独立写入层和 NVRAM 副本。使用 `--fresh` 时，新写入层基于 `guest/images/lumia820-stock.raw`。可传 `--disk <path>` 指定自定义已配置磁盘或写入层，`--headless` 用于 QMP 检查，编译着色器后可加 `--metal` 尝试实验性渲染。[可选 Metal 渲染](build.md#windows-phone-8-的可选-metal-渲染) · [QMP 命令](build.md#启动客体和查看画面)
 
@@ -81,4 +87,6 @@ python3.12 emulator/lumia820/prepare_ssdt.py guest/images/lumia820-wp81-stock.ra
 
 如需复用设置，关闭客体后将会话的 `disk.qcow2` 复制到 `runtime/lumia820-wp81-configured.qcow2`，并让它引用的后端磁盘保留在原路径。之后用 `./launchers/lumia820-wp81.command` 启动时，会在已配置磁盘之上创建新的写入层。两种磁盘均启用 SDHCI DMA 和实时 TCG。会话写入层和 NVRAM 副本位于 `runs/820-wp81-*/guest/`。
 
-默认的软件渲染和实验性 `--metal` 模式均从已配置磁盘进入了主屏。两种模式都能通过触控打开应用列表和计算器，输入 `6 × 7` 后显示 `42`。**Esc** 可返回应用列表，**F2** 可回到主屏。离线测试中，**F3** 显示了搜索载入画面。部分会话运行一段时间后，输入未引发可见的画面更新。
+默认的软件渲染和实验性 `--metal` 模式均从已配置磁盘进入了主屏。两种模式都能通过触控打开应用列表和计算器，输入 `6 × 7` 后显示 `42`。**Esc** 可返回应用列表，**F2** 可回到主屏。离线测试中，**F3** 显示了搜索载入画面。
+
+在已配置的 Cyan 磁盘上，实测空闲约一分钟后屏幕自动熄灭。轻点一次出现锁屏画面。解锁后可滑动打开应用列表，再按 **F2** 回到主屏。

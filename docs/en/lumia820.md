@@ -18,11 +18,13 @@ python3.12 emulator/lumia820/unpack_ffu.py \
   downloads/RM825_1232.2109.1242.1001_RETAIL_apac_hong_kong_280_01_99634_prd_signed.ffu \
   guest/images/lumia820-stock.raw
 python3.12 emulator/lumia820/prepare_ssdt.py guest/images/lumia820-stock.raw \
-  guest/firmware/rm825-9903-qcdx-input.aml
+  guest/firmware/rm825-9903-qcdx-panel.aml
 ./launchers/lumia820.command --fresh
 ```
 
-The AML from iASL `20260408` had SHA-256 `1569ec826a1806641201d6709191be6d19aacc707da668f9cac71f449aa805bd`.
+The AML from iASL `20260408` had SHA-256 `b3a68604039f57001d9c12936f12065fe183c23edbd6063527f17d720986ca1e`.
+
+If you already have the stock disk, rebuild QEMU and run just the `prepare_ssdt.py` command above. The new table keeps the primary display controller powered while the phone can still blank and lock the panel. The launcher and XAP installer prefer this table. They can still use `rm825-9903-qcdx-input.aml` if it is the only one installed, but a second wake failed with that older table in testing. Cyan uses its own table.
 
 ## Boot a configured disk and controls
 
@@ -34,7 +36,11 @@ Place your configured overlay at `runtime/lumia820-configured.qcow2` and keep it
 ./launchers/lumia820.command
 ```
 
-Use the mouse to tap or drag on the `480 × 800` touchscreen. The Cocoa window shows three navigation buttons in both `--fresh` and configured sessions. The buttons use the guest’s built-in HID-over-I²C driver. **Esc** goes back, **F2** opens Start, and **F3** opens Search.
+Click, drag or swipe with two fingers over the `480 × 800` touchscreen. The Cocoa window shows three navigation buttons in both `--fresh` and configured sessions. The buttons use the guest’s built-in HID-over-I²C driver. **Esc** goes back, **F2** opens Start, and **F3** opens Search.
+
+On both retail versions, **F12** (or **Fn+F12**) presses the power button. If the screen goes to sleep, tap once to wake it. Wait for the lock screen, then swipe up with a new gesture. The wake contact is consumed through release. A configured 9903 disk completed three consecutive idle, wake and unlock cycles with the new display table.
+
+In a window, both versions let the host pace the virtual clock during interaction. For configured 9903 disks, `--headless` and the XAP installer retain `-icount shift=2`.
 
 Each launch creates a separate disk layer and NVRAM copy under `runs/`. With `--fresh`, the new layer uses `guest/images/lumia820-stock.raw`. Pass `--disk <path>` to use a custom configured disk or overlay, `--headless` for QMP inspection, or `--metal` to try the experimental renderer after building the shader. [Optional Metal renderer](build.md#optional-metal-renderer-for-windows-phone-8) · [QMP commands](build.md#start-a-guest-and-inspect-its-screen)
 
@@ -81,4 +87,6 @@ The first boot writes a post-flash marker and restarts the VM. In setup, skip Wi
 
 To reuse that setup, close the guest and copy its `disk.qcow2` to `runtime/lumia820-wp81-configured.qcow2`. Keep the backing disk at the path recorded in the overlay. Then run `./launchers/lumia820-wp81.command` to boot with a new layer over the configured disk. The launcher enables SDHCI DMA and uses real-time TCG for both disk types. Session disk layers and NVRAM copies live under `runs/820-wp81-*/guest/`.
 
-Software rendering and the experimental `--metal` mode both reached Start on a configured disk. In both modes, touch opened the app list and Calculator, where entering `6 × 7` displayed `42`. **Esc** returned to the app list and **F2** returned to Start. **F3** showed the Search loading screen offline. Some longer sessions stopped showing visible responses to input.
+Software rendering and the experimental `--metal` mode both reached Start on a configured disk. In both modes, touch opened the app list and Calculator, where entering `6 × 7` displayed `42`. **Esc** returned to the app list and **F2** returned to Start. **F3** showed the Search loading screen offline.
+
+On a configured Cyan disk the display went dark after about a minute of inactivity. One tap brought up the lock screen. After unlocking, a swipe opened the app list and **F2** returned to Start.

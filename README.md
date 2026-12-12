@@ -22,13 +22,16 @@ Run Nokia Lumia 800 and Lumia 820 retail firmware, or a FLUID8660 development im
 
 ## Quick start
 
-Install the Apple command line tools (`xcode-select --install`) if needed. For the ARM guests, run the following from the repository root. The build downloads five pinned source archives. The two hardware tests can run as soon as QEMU is built. [Build options, Metal and QMP](docs/en/build.md)
+Install the Apple command line tools (`xcode-select --install`) if needed. For the ARM guests, run the following from the repository root. The build downloads five pinned source archives. The hardware tests run without phone firmware or the Lumia 800 helper. [Build options, Metal and QMP](docs/en/build.md)
 
 ```sh
 brew install python@3.12 ninja pkgconf glib pixman libpng libslirp
 python3.12 emulator/qemu/build.py /tmp/wp-qemu-build
 python3.12 tests/mdp4.py
 python3.12 tests/adreno225.py
+python3.12 tests/touch.py
+python3.12 tests/lumia800.py
+python3.12 tests/tcg.py
 ```
 
 Follow the guide for your guest to prepare its image. For Lumia 800, also build the external peripherals. Then double-click the matching file in `launchers/` or run it from a terminal. For example, to launch Lumia 800 with Windows Phone 7.8 or FLUID8660 with build 9513, use the corresponding command below.

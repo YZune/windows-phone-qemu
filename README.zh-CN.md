@@ -22,13 +22,16 @@
 
 ## 快速开始
 
-如尚未安装 Apple 命令行开发工具，请先运行 `xcode-select --install`。要运行上述 ARM 客体，请从仓库根目录执行以下命令。构建器会下载五个固定版本的源码包。构建好 QEMU 后，就能直接运行两项硬件测试。[构建选项、Metal 与 QMP](docs/zh-CN/build.md)
+如尚未安装 Apple 命令行开发工具，请先运行 `xcode-select --install`。要运行上述 ARM 客体，请从仓库根目录执行以下命令。构建器会下载五个固定版本的源码包。硬件测试无需手机固件或 Lumia 800 外设程序。[构建选项、Metal 与 QMP](docs/zh-CN/build.md)
 
 ```sh
 brew install python@3.12 ninja pkgconf glib pixman libpng libslirp
 python3.12 emulator/qemu/build.py /tmp/wp-qemu-build
 python3.12 tests/mdp4.py
 python3.12 tests/adreno225.py
+python3.12 tests/touch.py
+python3.12 tests/lumia800.py
+python3.12 tests/tcg.py
 ```
 
 按机型指南准备镜像。Lumia 800 还需要构建外设进程。之后可以在 `launchers/` 双击对应文件，也可以从终端运行。例如，启动 Lumia 800 的 Windows Phone 7.8 或 FLUID8660 的 build 9513，可分别使用以下命令。
