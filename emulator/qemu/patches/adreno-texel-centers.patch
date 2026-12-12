@@ -1,0 +1,84 @@
+diff --git a/hw/display/qcom-adreno-a2xx.c b/hw/display/qcom-adreno-a2xx.c
+--- a/hw/display/qcom-adreno-a2xx.c
++++ b/hw/display/qcom-adreno-a2xx.c
+@@ -1633,6 +1633,17 @@
+     return true;
+ }
+ 
++/*
++ * Perspective division can place a screen-aligned triangle just off
++ * texel centers. If the other taps together weigh at most 1/1024,
++ * even full contrast changes a channel by less than a quarter of one
++ * RGBA8 level. The rounded bytes are identical. Pass fractional parts.
++ */
++static inline bool a2xx_texel_center(float x, float y)
++{
++    return fabsf(x - 0.5f) + fabsf(y - 0.5f) <= 1.0f / 1024;
++}
++
+ static bool a2xx_fast_raster_rows(const A2xxFastTexJob *job,
+                                    unsigned y_start, unsigned y_end,
+                                    A2xxTexPageCache *cache)
+@@ -1663,6 +1674,12 @@
+     const bool tint = job->tint;
+     /* ONE/ZERO for both color and alpha replaces the destination. */
+     const bool blending = job->blending && blend != 0x00010001;
++    /* All four taps must be accessible, even those with zero weight. */
++    const bool direct = mapped_rgba && bilinear && !job->tiled &&
++                        job->swz_mode == swap + 1 && !job->straight &&
++                        !blending && !tint && !job->page_lo &&
++                        job->page_count * 1024 >=
++                        (size_t)(job->th - 1) * job->tpitch + job->tw;
+ 
+     for (unsigned y = y_start; y < y_end; y++) {
+         unsigned lo = row_spans[y] & 0xffff;
+@@ -1708,6 +1725,17 @@
+                 coord_y = CLAMP(coord_y, 0.0f, th_f);
+             }
+ 
++            if (direct) {
++                unsigned sx = coord_x, sy = coord_y;
++
++                if (a2xx_texel_center(coord_x - sx, coord_y - sy)) {
++                    unsigned offset = sy * job->tpitch + sx;
++
++                    dst_out[x] = ldl_le_p(job->tex_pages[offset >> 10] +
++                                          (offset & 1023) * 4);
++                    continue;
++                }
++            }
+             float src[4];
+             if (bilinear) {
+                 float cx = coord_x - 0.5f;
+@@ -2195,6 +2223,31 @@
+         (vertex[1].exported[0][0] - vertex[0].exported[0][0]) *
+         p.texture_width == basis[0][0]) {
+         return NULL;
++    }
++    /*
++     * One-to-one RGBA8 compositing. The software path can use the
++     * original packed texel for a center sample. This is a scheduling
++     * hint only. The CPU checks each sample again after interpolation.
++     */
++    if (!c->metal_verify && c->fast_fragments && !rectangle && p.bilinear &&
++        !p.tiled && !tint && (!blending || p.blend == 0x00010001) &&
++        p.format == 6 && !p.endian && p.swizzle == (p.swap ? 0x60a : 0x688) &&
++        (!p.perspective || (reciprocal_w[0] == reciprocal_w[1] &&
++                            reciprocal_w[0] == reciprocal_w[2]))) {
++        const float *a = vertex[0].exported[0];
++        float x = a[0] * p.texture_width + p.sample_offset - p.x0;
++        float y = a[1] * p.texture_height + p.sample_offset - p.y0;
++        bool identity = a2xx_texel_center(x - floorf(x), y - floorf(y));
++
++        for (unsigned i = 0; identity && i < 2; i++) {
++            const float *b = vertex[i + 1].exported[0];
++
++            identity &= (b[0] - a[0]) * p.texture_width == basis[i][0] &&
++                        (b[1] - a[1]) * p.texture_height == basis[i][1];
++        }
++        if (identity) {
++            return NULL;
++        }
+     }
+     if (!c->metal_verify && p.texture_bytes > pixels * 16) {
+         return NULL;

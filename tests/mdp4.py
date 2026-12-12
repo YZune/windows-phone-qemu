@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from os import environ
 from socket import AF_UNIX, SOCK_STREAM, socket
-from subprocess import Popen
+from subprocess import Popen, STDOUT, check_output
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
@@ -20,7 +20,7 @@ INTERRUPT = 0x5100054
 CLEAR = 0x5100058
 PLL_CTRL = 0x4700200
 PLL_READY = 0x4700280
-FRAME_NS = 16_666_667
+FRAME_NS = 1_000_000_000 // 60
 
 
 def check(qtest):
@@ -33,7 +33,10 @@ def check(qtest):
 
     qtest(f'writel {MIXER:#x} 0x100')
     qtest(f'writel {FLUSH:#x} 1')
-    qtest(f'clock_step {FRAME_NS}')
+    qtest(f'clock_step {FRAME_NS - 1}')
+    assert not qtest(f'readl {INTERRUPT:#x}') & 0x880
+    qtest('clock_step 1')
+    assert qtest(f'readl {INTERRUPT:#x}') & 0x880 == 0x880
     assert qtest(f'readl {FLUSH:#x}') == 1
     assert not qtest(f'readl {INTERRUPT:#x}') & 0x11
     print('Unconfigured RGB plane: overlay remains busy, no completion interrupt')
@@ -52,6 +55,14 @@ def check(qtest):
     qtest(f'clock_step {FRAME_NS}')
     assert qtest(f'readl {FLUSH:#x}') == 0x10
     print('Disconnected mixer with pending RGB bit: only overlay is acknowledged')
+
+    qtest(f'clock_step {3 * FRAME_NS + 5_000_000}')
+    qtest(f'writel {CLEAR:#x} 0xffffffff')
+    qtest(f'clock_step {FRAME_NS - 5_000_001}')
+    assert not qtest(f'readl {INTERRUPT:#x}') & 0x880
+    qtest('clock_step 1')
+    assert qtest(f'readl {INTERRUPT:#x}') & 0x880 == 0x880
+    print('60 Hz panel keeps VSYNC and read pointer on the same frame boundary')
 
 
 def run_qtest(check_registers, *options, machine_args=None, accelerator='qtest'):
@@ -121,4 +132,9 @@ def run_qtest_qmp(check, *options):
 
 
 if __name__ == '__main__':
+    # A property query creates a temporary device without a guest machine.
+    options = check_output([BINARY, '-device', 'qcom-mdp4-probe,help'],
+                           stderr=STDOUT, timeout=10)
+    assert b'gpu-chip-id=' in options, options
+    print('MDP4 properties can be queried before machine initialization')
     run_qtest(check)

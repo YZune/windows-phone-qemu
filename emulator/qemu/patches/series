@@ -20,6 +20,12 @@ lumia820-a225-chip-id.patch
 a2xx-vertex-index-offset.patch
 cocoa-phone-touch.patch
 lumia820-hid-level.patch
+adreno-compositor.patch
 lumia820-panel-wake.patch
 lumia800-timer-read.patch
+adreno-command-stream.patch
 qcdx-tablet-contact.patch
+adreno-nan-position.patch
+adreno-texel-centers.patch
+adreno-me-init.patch
+adreno-triangle-setup.patch

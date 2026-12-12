@@ -1,0 +1,77 @@
+diff --git a/hw/display/qcom-mdp4-probe.c b/hw/display/qcom-mdp4-probe.c
+--- a/hw/display/qcom-mdp4-probe.c
++++ b/hw/display/qcom-mdp4-probe.c
+@@ -1418,7 +1418,7 @@
+     }
+ }
+ 
+-static void qcom_probe_run_commands(QcomMdp4ProbeState *s)
++static void qcom_probe_run_commands(QcomMdp4ProbeState *s, bool init_only)
+ {
+     uint32_t inline_payload[64];
+     uint32_t *regs = s->banks[ADRENO_BANK].registers;
+@@ -1472,6 +1472,11 @@
+             return;
+         }
+         count = header >> 30 == 2 ? 0 : ((header >> 16) & 0x3fff) + 1;
++        if (init_only && (header >> 30 != CP_PACKET_TYPE3 ||
++                          ((header >> 8) & 0xff) != CP_OPCODE_ME_INIT ||
++                          count + 1 != available)) {
++            return;
++        }
+         if (count + 1 > available) {
+             qcom_probe_command_stall(s, stream, header, "incomplete packet");
+             return;
+@@ -1526,16 +1531,19 @@
+         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_DISPATCH_DELAY_NS);
+ }
+ 
+-static void qcom_probe_process_ring(void *opaque)
++static void qcom_probe_process_ring(QcomMdp4ProbeState *s, bool init_only)
+ {
+-    QcomMdp4ProbeState *s = opaque;
+-
+-    qcom_probe_run_commands(s);
++    qcom_probe_run_commands(s, init_only);
+     /* This also releases partially fetched packets on faults and waits. */
+     s->draw_cache = NULL;
+     qcom_probe_draw_cache_clear(s->draw_cache_buf);
+ }
+ 
++static void qcom_probe_command_timer(void *opaque)
++{
++    qcom_probe_process_ring(opaque, false);
++}
++
+ static uint64_t qcom_mdp4_probe_read(void *opaque, hwaddr offset, unsigned size)
+ {
+     QcomMdp4ProbeBank *bank = opaque;
+@@ -1638,6 +1646,19 @@
+     if (bank->index == ADRENO_BANK) {
+         QcomMdp4ProbeState *s = bank->owner;
+ 
++        /*
++         * The QCDX miniport submits ME_INIT alone and can sample RPTR
++         * before the first command timer runs. Retire just this bootstrap
++         * packet on the doorbell, using the normal decoder and writeback.
++         * All other work stays on the timer, including mixed submissions.
++         */
++        if (offset == CP_RB_WPTR && !s->me_initialized && !s->stream_count &&
++            !bank->registers[CP_RB_RPTR / 4] &&
++            value == ARRAY_SIZE(s->me_init) + 1) {
++            qcom_probe_process_ring(s, true);
++            /* A skipped batch must not snapshot the ring before its timer. */
++            s->stream_count = 0;
++        }
+         if (offset == RBBM_SOFT_RESET && (value & RBBM_RESET_CP)) {
+             qcom_probe_reset_cp(s);
+         }
+@@ -1745,7 +1766,7 @@
+     qdev_init_gpio_out_named(DEVICE(obj), &s->panel_off, "panel-off", 1);
+     s->draw_cache_buf = g_new0(QcomProbeDrawCache, 1);
+     s->command_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+-                                   qcom_probe_process_ring, s);
++                                   qcom_probe_command_timer, s);
+     s->display_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                    qcom_probe_display_tick, s);
+ 
