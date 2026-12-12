@@ -9,7 +9,19 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from emulator import qmp
+
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class InputTests(unittest.TestCase):
+    def test_qmp_preserves_every_phone_pixel(self):
+        for limit in (479, 799):
+            with self.subTest(limit=limit):
+                values = [qmp.absolute_axis(i, limit) for i in range(limit + 1)]
+                self.assertEqual((values[0], values[-1]), (0, 32767))
+                # Both Lumia controllers use QEMU's integer scaling.
+                self.assertEqual([x * limit // 32767 for x in values], list(range(limit + 1)))
 
 
 class LauncherTests(unittest.TestCase):

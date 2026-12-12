@@ -18,3 +18,4 @@ lumia820-draw-visibility.patch
 lumia820-wp81-adreno.patch
 lumia820-a225-chip-id.patch
 a2xx-vertex-index-offset.patch
+cocoa-phone-touch.patch

@@ -1,0 +1,834 @@
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -102,7 +102,10 @@ static void cocoa_switch(DisplayChangeListener *dcl,
+ static const char *pending_display_id;
+ static bool phone_navigation;
+ static bool retail_phone_navigation;
++static bool qcdx_touchscreen;
++static bool lumia800_touchscreen;
+ static bool phone_touchscreen;
++static int qcdx_scanout_index = -1;
+ #define PHONE_NAV_HEIGHT 88
+ #define COCOA_MIN_REFRESH_MS 16
+ #define COCOA_CLIPBOARD_POLL_MS 500
+@@ -115,6 +118,7 @@ static void cocoa_switch(DisplayChangeListener *dcl,
+     bool release_all;
+     bool has_key;
+     bool down;
++    bool timed_lift;
+     InputButton button;
+     unsigned int linux_key;
+     int x;
+@@ -128,6 +132,11 @@ static void cocoa_switch(DisplayChangeListener *dcl,
+ static unsigned cocoa_input_head;
+ static unsigned cocoa_input_count;
+ static QEMUBH *cocoa_input_bh;
++static QEMUTimer *cocoa_touch_timer;
++static int64_t cocoa_next_touch_ns;
++static int64_t cocoa_next_move_ns;
++static int64_t cocoa_release_ns;
++static int64_t cocoa_scroll_end_ns;
+ static bool cocoa_locks_initialized;
+ 
+ static QemuMutex cocoa_dirty_lock;
+@@ -139,28 +148,175 @@ static void cocoa_switch(DisplayChangeListener *dcl,
+ static int cocoa_dirty_y1;
+ static int64_t last_clipboard_check_ms = -COCOA_CLIPBOARD_POLL_MS;
+ 
++/* The QCDX shell starts horizontal page pans later than list scrolling. */
++#define COCOA_PHONE_PAN_PIXELS 24
++#define COCOA_PHONE_SETTLE_MS 112
++#define COCOA_PHONE_PAGE_PIXELS 56
++
++/*
++ * AppKit may collapse a complete drag into a down and a distant up. Work
++ * on the actual samples delivered to the phone, after move coalescing.
++ * Return zero at the target, or the delay in ms before the next sample.
++ * While the target is queued, newer motion can still replace it.
++ */
++static unsigned cocoa_phone_sample(CocoaPointerEvent *ev)
++{
++    static int start_x, start_y;
++    static int x, y;
++    static int moves;
++    int dx = ev->x - x;
++    int dy = ev->y - y;
++    int distance = MAX(abs(dx), abs(dy));
++    unsigned next_ms = 0;
++
++    if (ev->has_btn) {
++        start_x = ev->x;
++        start_y = ev->y;
++        moves = 0;
++    } else if (!moves) {
++        /*
++         * The shell measures a pan from its first sample outside the tap
++         * area. Keep small moves and insert a missing crossing on the
++         * latest segment, even if the drag has changed direction.
++         */
++        int total_x = ev->x - start_x;
++        int total_y = ev->y - start_y;
++        bool horizontal = abs(total_x) > abs(total_y);
++        int travel = horizontal ? total_x : total_y;
++        int pan = qcdx_touchscreen && horizontal ?
++                  COCOA_PHONE_PAGE_PIXELS : COCOA_PHONE_PAN_PIXELS;
++
++        if (abs(travel) >= pan) {
++            int sign = travel > 0 ? 1 : -1;
++            int length = sign * (horizontal ? dx : dy);
++            int step = pan - sign * (horizontal ? x - start_x : y - start_y);
++
++            moves = 1;
++            if (step > 0 && step < length) {
++                ev->x = x + dx * step / length;
++                ev->y = y + dy * step / length;
++                /*
++                 * With only 16 ms at the first vertical sample, the
++                 * Lumia 800 sometimes starts the list at the next one
++                 * and loses that part of the drag.
++                 */
++                next_ms = lumia800_touchscreen && !horizontal ? 20 : 16;
++            }
++        }
++    } else if (lumia800_touchscreen && distance > 0) {
++        /*
++         * Stay below the T9 jump limit (about 160 pixels) even on
++         * diagonals. A shorter second step lets the shell start tracking
++         * a page before a large horizontal jump followed by a pause.
++         */
++        int limit = moves == 1 && abs(dx) > abs(dy) && distance >= 96 ?
++                    48 : 96;
++        int steps = DIV_ROUND_UP(distance, limit);
++
++        /*
++         * Two reports can still look like a tap to the shell. Split
++         * a burst, but never subdivide a small continuous move.
++         */
++        if (moves < 4 && distance >= 8 * (4 - moves)) {
++            steps = MAX(steps, 4 - moves);
++        }
++        moves = MIN(moves + 1, 4);
++        if (steps > 1) {
++            ev->x = x + dx / steps;
++            ev->y = y + dy / steps;
++            next_ms = 16;
++        }
++    }
++    x = ev->x;
++    y = ev->y;
++    return next_ms;
++}
++
+ static void cocoa_input_bh_cb(void *opaque)
+ {
+-    CocoaPointerEvent batch[COCOA_INPUT_QUEUE_SIZE];
+-    unsigned count = 0;
+-
+-    qemu_mutex_lock(&cocoa_input_lock);
+-    while (cocoa_input_count > 0 && count < COCOA_INPUT_QUEUE_SIZE) {
+-        batch[count++] = cocoa_input_queue[cocoa_input_head];
+-        cocoa_input_head = (cocoa_input_head + 1) % COCOA_INPUT_QUEUE_SIZE;
+-        cocoa_input_count--;
+-    }
+-    qemu_mutex_unlock(&cocoa_input_lock);
+-
+     if (!dcl.con) {
+         return;
+     }
+-    for (unsigned i = 0; i < count; i++) {
+-        const CocoaPointerEvent *ev = &batch[i];
++    for (unsigned i = 0; i < COCOA_INPUT_QUEUE_SIZE; i++) {
++        CocoaPointerEvent item;
++        const CocoaPointerEvent *ev = &item;
++        unsigned next_ms = 0;
++
++        qemu_mutex_lock(&cocoa_input_lock);
++        if (!cocoa_input_count) {
++            qemu_mutex_unlock(&cocoa_input_lock);
++            return;
++        }
++        item = cocoa_input_queue[cocoa_input_head];
++        if (phone_touchscreen && ev->is_abs) {
++            /*
++             * AppKit can deliver a trackpad click or a whole short drag in
++             * one run-loop turn. Give the guest time to sample the contact
++             * even when TCG is behind. Keep the head queued so later moves
++             * can still coalesce without passing a press or release.
++             */
++            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++            int64_t due = cocoa_next_touch_ns;
++            unsigned spacing_ms = ev->has_btn ? 8 : 4;
++
++            if (!ev->has_btn) {
++                due = MAX(due, cocoa_next_move_ns);
++            } else if (!ev->down) {
++                due = MAX(due, cocoa_release_ns);
++                if (ev->timed_lift) {
++                    due = MAX(due, cocoa_scroll_end_ns);
++                }
++            }
++            if (now < due) {
++                timer_mod_ns(cocoa_touch_timer, due);
++                qemu_mutex_unlock(&cocoa_input_lock);
++                return;
++            }
++            if (ev->has_btn && ev->down) {
++                cocoa_release_ns = now + (lumia800_touchscreen ? 18 : 24) * SCALE_MS;
++            }
++            /*
++             * The Lumia 800 controller integrates three 198 Hz samples
++             * before reporting contact. Leave room to sample the initial
++             * position, the last move, and the no-contact scans between
++             * successive taps at the same location.
++             */
++            if (lumia800_touchscreen) {
++                spacing_ms = ev->has_btn ? (ev->down ? 16 : 12) : 6;
++            }
++            /*
++             * Coalesce successive moves on both QCDX input devices at
++             * the panel rate instead of backing up reports behind frames.
++             * Never delay the release or a new contact by the move budget.
++             */
++            if (!ev->has_btn && qcdx_touchscreen) {
++                cocoa_next_move_ns = now + 16 * SCALE_MS;
++            } else {
++                cocoa_next_move_ns = 0;
++            }
++            next_ms = cocoa_phone_sample(&item);
++            if (lumia800_touchscreen && next_ms) {
++                spacing_ms = next_ms;
++            }
++            /*
++             * When the host supplies no scroll phase, the timeout can
++             * expire before TCG catches up. Count the idle tail from the
++             * final delivered move to avoid a spurious high-speed fling.
++             */
++            if (!ev->has_btn) {
++                cocoa_scroll_end_ns = now + COCOA_PHONE_SETTLE_MS * SCALE_MS;
++            }
++            cocoa_next_touch_ns = now + spacing_ms * SCALE_MS;
++        }
++        if (!next_ms) {
++            cocoa_input_head = (cocoa_input_head + 1) % COCOA_INPUT_QUEUE_SIZE;
++            cocoa_input_count--;
++        }
++        qemu_mutex_unlock(&cocoa_input_lock);
+ 
+         if (ev->has_key) {
+             qemu_input_event_send_key_linux(NULL, ev->linux_key, true);
+-            qemu_input_event_send_key_delay(50);
++            qemu_input_event_send_key_delay(ev->linux_key == KEY_F12 ? 180 : 50);
+             qemu_input_event_send_key_linux(NULL, ev->linux_key, false);
+             continue;
+         }
+@@ -173,6 +329,13 @@ static void cocoa_input_bh_cb(void *opaque)
+         }
+         if (ev->has_pos) {
+             if (ev->is_abs) {
++                if (phone_touchscreen) {
++                    /* Both conversions truncate. Round up the first to
++                     * preserve the original pixel after device scaling. */
++                    item.x = DIV_ROUND_UP(item.x * INPUT_EVENT_ABS_MAX, item.w);
++                    item.y = DIV_ROUND_UP(item.y * INPUT_EVENT_ABS_MAX, item.h);
++                    item.w = item.h = INPUT_EVENT_ABS_MAX;
++                }
+                 qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, ev->x, 0, ev->w);
+                 qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, ev->y, 0, ev->h);
+             } else {
+@@ -187,6 +350,45 @@ static void cocoa_input_bh_cb(void *opaque)
+     }
+ }
+ 
++static CocoaPointerEvent *cocoa_input_at(unsigned offset)
++{
++    return &cocoa_input_queue[(cocoa_input_head + offset) % COCOA_INPUT_QUEUE_SIZE];
++}
++
++/*
++ * Called under cocoa_input_lock when the ring is full. A phone press
++ * may already be in the guest. Preserve its remaining motion and lift.
++ * Drop the oldest complete, unstarted gesture or navigation key instead.
++ */
++static unsigned cocoa_phone_make_room(void)
++{
++    unsigned first = COCOA_INPUT_QUEUE_SIZE;
++
++    for (unsigned i = 0; i < cocoa_input_count; i++) {
++        const CocoaPointerEvent *item = cocoa_input_at(i);
++
++        if (item->has_key) {
++            first = i;
++        } else if (!item->has_btn) {
++            continue;
++        } else if (item->down) {
++            first = i;
++            continue;
++        } else if (first == COCOA_INPUT_QUEUE_SIZE) {
++            continue;
++        }
++
++        unsigned removed = i - first + 1;
++        /* Only the tail of an in-progress drag can precede first. */
++        while (first > 0) {
++            first--;
++            *cocoa_input_at(first + removed) = *cocoa_input_at(first);
++        }
++        return removed;
++    }
++    return 1;
++}
++
+ static void cocoa_input_push(const CocoaPointerEvent *ev)
+ {
+     if (!cocoa_locks_initialized) {
+@@ -194,9 +396,7 @@ static void cocoa_input_push(const CocoaPointerEvent *ev)
+     }
+     qemu_mutex_lock(&cocoa_input_lock);
+     if (!ev->has_btn && !ev->release_all && !ev->has_key && cocoa_input_count > 0) {
+-        unsigned tail = (cocoa_input_head + cocoa_input_count - 1) %
+-                        COCOA_INPUT_QUEUE_SIZE;
+-        CocoaPointerEvent *last = &cocoa_input_queue[tail];
++        CocoaPointerEvent *last = cocoa_input_at(cocoa_input_count - 1);
+ 
+         if (!last->has_btn && !last->release_all && !last->has_key &&
+             last->is_abs == ev->is_abs) {
+@@ -217,11 +417,12 @@ static void cocoa_input_push(const CocoaPointerEvent *ev)
+         }
+     }
+     if (cocoa_input_count == COCOA_INPUT_QUEUE_SIZE) {
+-        cocoa_input_head = (cocoa_input_head + 1) % COCOA_INPUT_QUEUE_SIZE;
+-        cocoa_input_count--;
+-    }
+-    cocoa_input_queue[(cocoa_input_head + cocoa_input_count) %
+-                      COCOA_INPUT_QUEUE_SIZE] = *ev;
++        unsigned removed = phone_touchscreen ? cocoa_phone_make_room() : 1;
++
++        cocoa_input_head = (cocoa_input_head + removed) % COCOA_INPUT_QUEUE_SIZE;
++        cocoa_input_count -= removed;
++    }
++    *cocoa_input_at(cocoa_input_count) = *ev;
+     cocoa_input_count++;
+     if (cocoa_input_bh) {
+         qemu_bh_schedule(cocoa_input_bh);
+@@ -318,6 +519,13 @@ @interface QemuCocoaView : NSView
+     BOOL isMouseGrabbed;
+     BOOL isAbsoluteEnabled;
+     NSUInteger phoneAction;
++    BOOL phonePressed;
++    BOOL phoneScrolling;
++    BOOL phoneReleasePending;
++    NSPoint phonePoint;
++    NSPoint phoneOrigin;
++    NSTimeInterval phoneMoveTime;
++    id phoneActivity;
+     CFMachPortRef eventsTap;
+     CGColorSpaceRef colorspace;
+     CALayer *cursorLayer;
+@@ -338,6 +546,10 @@ - (BOOL) isMouseGrabbed;
+ - (QEMUScreen) gscreen;
+ - (void) raiseAllKeys;
+ - (void)pressPhoneKey:(unsigned int)key;
++- (void)sendPhonePoint:(NSPoint)point down:(BOOL)down;
++- (void)endPhoneTouch;
++- (void)phoneFocusLost;
++- (void)endPhoneActivity;
+ @end
+ 
+ QemuCocoaView *cocoaView;
+@@ -455,6 +667,7 @@ - (void) dealloc
+         CFRelease(eventsTap);
+     }
+ 
++    [self endPhoneActivity];
+     CGColorSpaceRelease(colorspace);
+     [cursorLayer release];
+     cursor_unref(cursor);
+@@ -712,7 +925,7 @@ - (void) updateUIInfoLocked
+ {
+     /* Must be called with the BQL, i.e. via updateUIInfo */
+     NSSize frameSize;
+-    QemuUIInfo info;
++    QemuUIInfo info = { 0 };
+ 
+     if (!qemu_console_is_graphic(dcl.con)) {
+         return;
+@@ -728,10 +941,15 @@ - (void) updateUIInfoLocked
+ 
+         frameSize = isFullscreen && !phone_navigation ? [self screenSafeAreaSize] : [self frame].size;
+ 
++        if (phone_touchscreen) {
++            /* An adaptive display may have no fixed nominal period. */
++            qemu_console_listener_set_refresh(&dcl, COCOA_MIN_REFRESH_MS);
++        }
+         if (!CVDisplayLinkCreateWithCGDisplay(display, &displayLink)) {
+             CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(displayLink);
+             CVDisplayLinkRelease(displayLink);
+-            if (!(period.flags & kCVTimeIsIndefinite)) {
++            if (!(period.flags & kCVTimeIsIndefinite) &&
++                period.timeValue > 0 && period.timeScale > 0) {
+                 uint64_t interval = 1000 * period.timeValue / period.timeScale;
+                 if (interval < COCOA_MIN_REFRESH_MS) {
+                     interval = COCOA_MIN_REFRESH_MS;
+@@ -903,6 +1121,7 @@ - (void) handleMonitorInput:(NSEvent *)event
+ 
+ - (void)pressPhoneKey:(unsigned int)key
+ {
++    [self endPhoneTouch];
+     ++phoneAction;
+     NSUInteger request = phoneAction;
+     if (retail_phone_navigation) {
+@@ -938,22 +1157,18 @@ - (void)pressPhoneKey:(unsigned int)key
+         if (request != self->phoneAction || !self.window.isKeyWindow) {
+             return;
+         }
+-        __block bool pressed = false;
+-        with_bql(^{
+-            pixman_image_t *image = phone_surface_locked();
+-            if (image && phone_has_arrow(image, targetX, -1)) {
+-                qemu_input_queue_btn(dcl.con, INPUT_BUTTON_LEFT, true);
+-                qemu_input_event_sync();
+-                pressed = true;
+-            }
+-        });
+-        if (pressed) {
++        if (bool_with_bql(^bool {
++                pixman_image_t *image = phone_surface_locked();
++                return image && phone_has_arrow(image, targetX, -1);
++            })) {
++            /* A later physical press must supersede this synthetic tap. */
++            [self sendPhonePoint:NSMakePoint(targetX, screen.height - 115) down:YES];
++            NSUInteger tap = phoneAction;
+             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 130 * NSEC_PER_MSEC),
+                            dispatch_get_main_queue(), ^{
+-                with_bql(^{
+-                    qemu_input_queue_btn(dcl.con, INPUT_BUTTON_LEFT, false);
+-                    qemu_input_event_sync();
+-                });
++                if (tap == self->phoneAction) {
++                    [self endPhoneTouch];
++                }
+             });
+         }
+     });
+@@ -967,11 +1182,17 @@ - (bool) handleEvent:(NSEvent *)event
+          type != NSEventTypeFlagsChanged && type != NSEventTypeScrollWheel)) {
+         return false;
+     }
++    if (phone_touchscreen && type == NSEventTypeScrollWheel &&
++        event.hasPreciseScrollingDeltas) {
++        /* AppKit routes the gesture to the view under the cursor. */
++        return false;
++    }
+     if (phone_navigation && (type == NSEventTypeKeyDown || type == NSEventTypeKeyUp) &&
+         !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
+                                   NSEventModifierFlagShift | NSEventModifierFlagOption))) {
+         unsigned int key = cocoa_keycode_to_linux(event.keyCode);
+-        if (key == KEY_ESC || key == KEY_F2 || key == KEY_F3) {
++        if (key == KEY_ESC || key == KEY_F2 || key == KEY_F3 ||
++            (key == KEY_F12 && retail_phone_navigation && qcdx_touchscreen)) {
+             if (type == NSEventTypeKeyDown && !event.isARepeat) {
+                 [self pressPhoneKey:key];
+             }
+@@ -1214,6 +1435,236 @@ - (bool) handleEventLocked:(NSEvent *)event
+     }
+ }
+ 
++- (BOOL)acceptsFirstMouse:(NSEvent *)event
++{
++    return phone_touchscreen || [super acceptsFirstMouse:event];
++}
++
++- (void)endPhoneActivity
++{
++    if (phoneActivity) {
++        [[NSProcessInfo processInfo] endActivity:phoneActivity];
++        [phoneActivity release];
++        phoneActivity = nil;
++    }
++}
++
++/* Phone contacts belong to the view that received mouseDown, independent
++ * of enter/exit tracking, mouse grab and the navigation strip. */
++- (void)sendPhonePoint:(NSPoint)point down:(BOOL)down
++{
++    int w = MAX(1, screen.width - 1);
++    int h = MAX(1, screen.height - 1);
++    CocoaPointerEvent ev = {
++        .is_abs = true,
++        .has_pos = true,
++        .has_btn = phonePressed != down,
++        .timed_lift = !down && phoneScrolling && phoneReleasePending,
++        .down = down,
++        .button = INPUT_BUTTON_LEFT,
++        .x = CLAMP((int)point.x, 0, w),
++        .y = CLAMP((int)(screen.height - point.y), 0, h),
++        .w = w,
++        .h = h,
++    };
++
++    if (ev.has_btn && down) {
++        phoneOrigin = point;
++        phoneMoveTime = 0;
++        phoneAction++;
++        [NSObject cancelPreviousPerformRequestsWithTarget:self
++                selector:@selector(endPhoneActivity) object:nil];
++        if (!phoneActivity) {
++            phoneActivity = [[[NSProcessInfo processInfo]
++                beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
++                reason:@"Phone touchscreen interaction"] retain];
++        }
++    } else if (ev.has_btn) {
++        /*
++         * A burst can take several T9 scans to reach the requested Y. If
++         * the finger has already stopped, let the phone observe the pause
++         * too. Otherwise lifting can turn a short list drag into a fling.
++         */
++        if (lumia800_touchscreen && phoneMoveTime > 0 &&
++            fabs(point.y - phoneOrigin.y) > fabs(point.x - phoneOrigin.x) &&
++            NSProcessInfo.processInfo.systemUptime - phoneMoveTime >=
++                COCOA_PHONE_SETTLE_MS / 1000.0) {
++            ev.timed_lift = true;
++        }
++        /* Let the release animation finish before allowing App Nap. */
++        [self performSelector:@selector(endPhoneActivity) withObject:nil afterDelay:2];
++    } else if (lumia800_touchscreen) {
++        phoneMoveTime = NSProcessInfo.processInfo.systemUptime;
++    }
++    phonePoint = point;
++    phonePressed = down;
++    cocoa_input_push(&ev);
++}
++
++- (void)cancelPhoneRelease
++{
++    if (phoneReleasePending) {
++        [NSObject cancelPreviousPerformRequestsWithTarget:self
++                selector:@selector(endPhoneTouch) object:nil];
++        phoneReleasePending = NO;
++    }
++}
++
++- (void)deferPhoneRelease
++{
++    [self cancelPhoneRelease];
++    phoneReleasePending = YES;
++    [self performSelector:@selector(endPhoneTouch) withObject:nil
++               afterDelay:phoneScrolling ? 0.150 : 0.120];
++}
++
++- (void)phoneFocusLost
++{
++    /*
++     * AppKit can keep sending a drag or scroll to a window that resigned
++     * key. An immediate lift can split a scroll or turn a drag into a tap.
++     * Keep the contact and its origin unless delivery stops.
++     */
++    if (phonePressed || phoneScrolling) {
++        [self deferPhoneRelease];
++    }
++}
++
++- (void)endPhoneTouch
++{
++    if (phonePressed) {
++        [self sendPhonePoint:phonePoint down:NO];
++    }
++    [self cancelPhoneRelease];
++    phoneScrolling = NO;
++}
++
++/*
++ * A trackpad scroll is relative. Make space for the first pan packet
++ * even if AppKit delivered it in one burst, with room for continuation.
++ * Never relocate a physical press or an existing contact.
++ */
++static CGFloat cocoa_scroll_origin(CGFloat start, CGFloat delta, CGFloat lo,
++                                   CGFloat hi, CGFloat threshold)
++{
++    CGFloat span = hi - lo;
++    CGFloat room = delta < 0 ? start - lo : hi - start;
++
++    /* Several small deltas may follow the one crossing the threshold. */
++    if (fabs(delta) < threshold || room >= MAX(span / 4, fabs(delta))) {
++        return start;
++    }
++    room = MIN(span, MAX(span / 2, fabs(delta)));
++    return delta < 0 ? lo + room : hi - room;
++}
++
++- (void)scrollWheel:(NSEvent *)event
++{
++    if (!phone_touchscreen || !event.hasPreciseScrollingDeltas) {
++        [super scrollWheel:event];
++        return;
++    }
++    /* Let the phone calculate inertia once. Never turn momentum, resting
++     * fingers or a scroll during a physical drag into another tap. */
++    if (!isAbsoluteEnabled || (phonePressed && !phoneScrolling)) {
++        return;
++    }
++    if (event.momentumPhase ||
++        (event.phase & (NSEventPhaseEnded | NSEventPhaseCancelled))) {
++        /* A real end packet supersedes the fallback, even after focus loss. */
++        [self cancelPhoneRelease];
++        [self endPhoneTouch];
++        return;
++    }
++    if (event.phase &&
++        !(event.phase & (NSEventPhaseBegan | NSEventPhaseChanged))) {
++        return;
++    }
++    if (!event.phase && !event.scrollingDeltaX && !event.scrollingDeltaY) {
++        return;
++    }
++    /* A gesture may enter this view after its first packet. */
++    if (!phoneScrolling || (event.phase & NSEventPhaseBegan)) {
++        NSPoint origin = event.locationInWindow;
++        if (!event.window) {
++            origin = [self.window convertPointFromScreen:origin];
++        }
++        [self endPhoneTouch];
++        phoneOrigin = [self convertPoint:origin fromView:nil];
++        if (!NSPointInRect(phoneOrigin, self.bounds)) {
++            return;
++        }
++        phonePoint = phoneOrigin;
++        phoneScrolling = YES;
++    }
++    /*
++     * Precise pixel scrolling can arrive with no phase at all. Group
++     * those packets into one contact and supply its missing lift. Arm
++     * the timeout even below the movement threshold so unrelated small
++     * gestures cannot accumulate into a tap. After losing focus or
++     * leaving the view, renew the fallback on every further packet in
++     * case AppKit stops delivery without the expected end phase.
++     */
++    if (!event.phase || phoneReleasePending) {
++        [self deferPhoneRelease];
++    }
++
++    NSSize frame = self.frame.size;
++    NSSize bounds = self.bounds.size;
++    if (frame.width <= 0 || frame.height <= 0) {
++        [self endPhoneTouch];
++        return;
++    }
++    NSPoint next = NSMakePoint(
++        phonePoint.x + event.scrollingDeltaX * bounds.width / frame.width,
++        phonePoint.y - event.scrollingDeltaY * bounds.height / frame.height);
++    if (!phonePressed) {
++        CGFloat dx = next.x - phoneOrigin.x;
++        CGFloat dy = next.y - phoneOrigin.y;
++
++        /*
++         * Do not turn a small two-finger movement over a button into
++         * a tap. Accumulate until there is room to pan past the first
++         * sample. This only gates the start of a relative gesture.
++         */
++        bool horizontal = fabs(dx) > fabs(dy);
++        int threshold = horizontal ? COCOA_PHONE_PAGE_PIXELS + 4 :
++                        2 * COCOA_PHONE_PAN_PIXELS;
++
++        if (NSEqualPoints(next, phonePoint)) {
++            return;
++        }
++        /* One isolated delta can begin and end inside the same key.
++         * Require more travel until a second delta confirms the gesture.
++         */
++        if (NSEqualPoints(phonePoint, phoneOrigin)) {
++            threshold = horizontal ? 2 * COCOA_PHONE_PAGE_PIXELS :
++                        4 * COCOA_PHONE_PAN_PIXELS;
++        }
++
++        if (MAX(fabs(dx), fabs(dy)) < threshold) {
++            phonePoint = next;
++            return;
++        }
++        /* sendPhonePoint flips Y and clamps to the last guest pixel. */
++        phoneOrigin.x = cocoa_scroll_origin(phoneOrigin.x, dx, 0,
++                                             bounds.width - 1, threshold);
++        phoneOrigin.y = cocoa_scroll_origin(phoneOrigin.y, dy, 1,
++                                             bounds.height, threshold);
++        if (qcdx_touchscreen && !retail_phone_navigation) {
++            /* The 9513 app list ignores pans starting in its left gutter. */
++            phoneOrigin.x = MAX(phoneOrigin.x, 24);
++        }
++        next = NSMakePoint(phoneOrigin.x + dx, phoneOrigin.y + dy);
++        [self sendPhonePoint:phoneOrigin down:YES];
++    }
++    next.x = CLAMP(next.x, 0, bounds.width);
++    next.y = CLAMP(next.y, 0, bounds.height);
++    if (!NSEqualPoints(next, phonePoint)) {
++        [self sendPhonePoint:next down:YES];
++    }
++}
++
+ - (void) enqueueMouseEvent:(NSEvent *)event hasButton:(bool)hasButton
+                     button:(InputButton)button down:(bool)down
+ {
+@@ -1242,12 +1693,21 @@ - (void) enqueueMouseEvent:(NSEvent *)event hasButton:(bool)hasButton
+ 
+ - (void) handleMouseEvent:(NSEvent *)event button:(InputButton)button down:(bool)down
+ {
+-    if (phone_navigation && down) {
+-        phoneAction++;
+-        if (isAbsoluteEnabled && !isMouseGrabbed &&
+-            NSPointInRect([self convertPoint:event.locationInWindow fromView:nil], self.bounds)) {
+-            [self grabMouse];
+-        }
++    if (phone_touchscreen) {
++        if (button != INPUT_BUTTON_LEFT || !isAbsoluteEnabled) {
++            return;
++        }
++        NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
++        if (down) {
++            [self endPhoneTouch];
++            [self sendPhonePoint:point down:YES];
++        } else if (phonePressed && !phoneScrolling) {
++            if (!NSEqualPoints(phonePoint, point)) {
++                [self sendPhonePoint:point down:YES];
++            }
++            [self endPhoneTouch];
++        }
++        return;
+     }
+     if (!isMouseGrabbed) {
+         return;
+@@ -1267,14 +1727,18 @@ - (void) handleMouseEvent:(NSEvent *)event
+ 
+ - (void) mouseExited:(NSEvent *)event
+ {
+-    if (isAbsoluteEnabled && isMouseGrabbed) {
++    /* A held drag still belongs to this view until mouseUp. Scroll
++     * delivery may continue here or move to a different view. */
++    if (phoneScrolling) {
++        [self deferPhoneRelease];
++    } else if (!phone_touchscreen && isAbsoluteEnabled && isMouseGrabbed) {
+         [self ungrabMouse];
+     }
+ }
+ 
+ - (void) mouseEntered:(NSEvent *)event
+ {
+-    if (isAbsoluteEnabled && !isMouseGrabbed) {
++    if (!phone_touchscreen && isAbsoluteEnabled && !isMouseGrabbed) {
+         [self grabMouse];
+     }
+ }
+@@ -1304,6 +1768,16 @@ - (void) otherMouseDown:(NSEvent *)event
+ 
+ - (void) mouseDragged:(NSEvent *)event
+ {
++    if (phone_touchscreen) {
++        if (phonePressed && !phoneScrolling) {
++            [self sendPhonePoint:[self convertPoint:event.locationInWindow fromView:nil]
++                            down:YES];
++            if (phoneReleasePending) {
++                [self deferPhoneRelease];
++            }
++        }
++        return;
++    }
+     [self handleMouseEvent:event];
+ }
+ 
+@@ -1319,7 +1793,7 @@ - (void) otherMouseDragged:(NSEvent *)event
+ 
+ - (void) mouseUp:(NSEvent *)event
+ {
+-    if (!isMouseGrabbed) {
++    if (!phone_touchscreen && !isMouseGrabbed) {
+         [self grabMouse];
+     }
+ 
+@@ -1339,6 +1813,9 @@ - (void) otherMouseUp:(NSEvent *)event
+ - (void) grabMouse
+ {
+     COCOA_DEBUG("QemuCocoaView: grabMouse\n");
++    if (phone_touchscreen) {
++        return;
++    }
+ 
+     if (qemu_name)
+         [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)", qemu_name]];
+@@ -1352,6 +1829,10 @@ - (void) grabMouse
+ - (void) ungrabMouse
+ {
+     COCOA_DEBUG("QemuCocoaView: ungrabMouse\n");
++    if (phone_touchscreen) {
++        [self endPhoneTouch];
++        return;
++    }
+ 
+     if (qemu_name)
+         [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s", qemu_name]];
+@@ -1372,6 +1853,9 @@ - (void) notifyMouseModeChange {
+         return;
+     }
+ 
++    if (phone_touchscreen) {
++        [self endPhoneTouch];
++    }
+     isAbsoluteEnabled = tIsAbsoluteEnabled;
+ 
+     if (isMouseGrabbed) {
+@@ -1691,7 +2175,11 @@ - (NSApplicationPresentationOptions) window:(NSWindow *)window
+ - (void) windowDidResignKey: (NSNotification *)aNotification
+ {
+     COCOA_DEBUG("%s\n", __func__);
+-    [cocoaView ungrabMouse];
++    if (phone_touchscreen) {
++        [cocoaView phoneFocusLost];
++    } else {
++        [cocoaView ungrabMouse];
++    }
+     [cocoaView raiseAllKeys];
+ }
+ 
+@@ -2388,6 +2876,9 @@ static void cocoa_refresh(DisplayChangeListener *dcl)
+                                                               0, NULL);
+         if (con) {
+             int index = qemu_console_get_index(con);
++            if (!strcmp(pending_display_id, "qcdx")) {
++                qcdx_scanout_index = index;
++            }
+             pending_display_id = NULL;
+             /* Switch outside the current display-listener iteration. */
+             dispatch_async(dispatch_get_main_queue(), ^{
+@@ -2395,7 +2886,11 @@ static void cocoa_refresh(DisplayChangeListener *dcl)
+             });
+         }
+     }
+-    qemu_console_hw_update(dcl->con);
++    /* QCDX already scans out on every MDP4 panel tick. A second scan
++     * from the host refresh timer can show a partially rendered buffer. */
++    if (dcl->con && qemu_console_get_index(dcl->con) != qcdx_scanout_index) {
++        qemu_console_hw_update(dcl->con);
++    }
+ 
+     int64_t now_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+     if (now_ms - last_clipboard_check_ms >= COCOA_CLIPBOARD_POLL_MS) {
+@@ -2439,11 +2934,14 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
+     const char *navigation = g_getenv("WP8_COCOA_NAVIGATION");
+     retail_phone_navigation = g_strcmp0(navigation, "retail") == 0;
+     phone_navigation = retail_phone_navigation || g_strcmp0(navigation, "1") == 0;
++    qcdx_touchscreen = g_strcmp0(pending_display_id, "qcdx") == 0;
++    lumia800_touchscreen = retail_phone_navigation && !pending_display_id;
+     phone_touchscreen = phone_navigation || pending_display_id != NULL;
+     qemu_mutex_init(&cocoa_input_lock);
+     qemu_mutex_init(&cocoa_dirty_lock);
+     cocoa_locks_initialized = true;
+     cocoa_input_bh = qemu_bh_new(cocoa_input_bh_cb, NULL);
++    cocoa_touch_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cocoa_input_bh_cb, NULL);
+ 
+     // Pull this console process up to being a fully-fledged graphical
+     // app with a menubar and Dock icon
+@@ -2527,6 +3025,7 @@ static void cocoa_display_cleanup(void)
+         bh = cocoa_input_bh;
+         cocoa_input_bh = NULL;
+         qemu_mutex_unlock(&cocoa_input_lock);
++        timer_free(cocoa_touch_timer);
+         if (bh) {
+             qemu_bh_delete(bh);
+         }

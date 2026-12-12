@@ -9,6 +9,11 @@ import time
 from pathlib import Path
 
 
+def absolute_axis(pixel, limit):
+    """Match Cocoa's conversion before the phone scales back by truncation."""
+    return math.ceil(pixel * 32767 / limit)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run', type=Path)
@@ -55,7 +60,7 @@ def main():
             def position(x, y):
                 if not (0 <= x < 480 and 0 <= y < 800):
                     parser.error('Coordinates must be inside the 480 by 800 screen')
-                return [{'type': 'abs', 'data': {'axis': axis, 'value': round(value * 32767 / limit)}}
+                return [{'type': 'abs', 'data': {'axis': axis, 'value': absolute_axis(value, limit)}}
                         for axis, value, limit in [('x', x, 479), ('y', y, 799)]]
 
             def button(down):
