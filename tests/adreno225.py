@@ -108,6 +108,42 @@ def check_shader(qtest):
     print('A225 shader selects RGBA lanes and renders zero times an infinite reciprocal')
 
 
+def check_vertex_offset(qtest):
+    vertices = 0x1000
+    indices = 0x1100
+    surface = 0x3000
+    write_floats(qtest, RAM + vertices, [2, 2, 6, 2, 2, 6, 6, 6,
+                                        2, 14, 6, 14, 2, 18, 6, 18])
+    setup_linear_target(qtest, vertices, 64, surface)
+    red = [0xc0042d00, 0, 0x3f800000, 0, 0, 0x3f800000]
+    blue = [0xc0042d00, 0, 0, 0, 0x3f800000, 0x3f800000]
+    green = [0xc0042d00, 0, 0, 0x3f800000, 0, 0x3f800000]
+    set_vertex_offset = [0xc0012d00, 0x00040102]  # VGT_INDX_OFFSET
+    draw_strip = [0xc0022200, 0, 0x86, 4]
+    commands = [*upload_shader(0, VERTEX_SHADER), *upload_shader(1, SOLID),
+                *set_vertex_offset, 0, *red, *draw_strip,
+                *set_vertex_offset, 4, *blue, *draw_strip, *MARKER]
+    submit(qtest, commands, len(commands), MARKER[-1])
+
+    def pixel(y):
+        return qtest(f'readl {RAM + surface + (y * 32 + 3) * 4:#x}')
+
+    actual = (pixel(3), pixel(9), pixel(15))
+    assert actual == (0xff0000ff, 0, 0xffff0000), tuple(hex(value) for value in actual)
+    print('A225 auto-indexed strips use their own base vertices in a shared buffer')
+
+    # Indexed vertices 4, 5, 6 wrap to 0, 1, 2 after adding a base of -4.
+    qtest(f'writel {RAM + indices:#x} 0x00050004')
+    qtest(f'writel {RAM + indices + 4:#x} 6')
+    draw_indexed = [0xc0042200, 0, 4, 3, GPU_RAM + indices, 6]
+    commands = [*upload_shader(0, VERTEX_SHADER), *upload_shader(1, SOLID),
+                *set_vertex_offset, 0xfffffffc, *green, *draw_indexed, *MARKER]
+    submit(qtest, commands, len(commands), MARKER[-1])
+    actual = (pixel(3), pixel(9), pixel(15))
+    assert actual == (0xff00ff00, 0, 0xffff0000), tuple(hex(value) for value in actual)
+    print('A225 indexed triangles add the base vertex with 24-bit wraparound')
+
+
 def check(qtest):
     initialize(qtest)
     bin_data = [0xc0022f00, 0x20400000, 0x20401000, 1]
@@ -120,6 +156,7 @@ def check(qtest):
     submit(qtest, bin_data + invalid_draw + MARKER, 4, 0)
     print('A drawing packet with indices remains pending at its own read pointer')
     check_shader(qtest)
+    check_vertex_offset(qtest)
 
 
 def check_remap(qtest):

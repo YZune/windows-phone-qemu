@@ -1,0 +1,24 @@
+--- a/hw/display/qcom-adreno-a2xx.c
++++ b/hw/display/qcom-adreno-a2xx.c
+@@ -41,6 +41,7 @@
+ #define A2XX_WINDOW_OFFSET 0x2080
+ #define A2XX_WINDOW_SCISSOR_TL 0x2081
+ #define A2XX_WINDOW_SCISSOR_BR 0x2082
++#define A2XX_VGT_INDX_OFFSET 0x2102
+ #define A2XX_COLOR_MASK 0x2104
+ #define A2XX_DEPTH_CONTROL 0x2200
+ #define A2XX_BLEND_CONTROL 0x2201
+@@ -2173,7 +2174,12 @@
+         return a2xx_fail(context, "GMEM resolve state", copy_info);
+     }
+     for (unsigned index = 0; index < 3; index++) {
+-        vertex[index].temporary[0][0] = indices[index];
++        /* VGT applies the base vertex before any shader fetch or ALU work.
++         * Both indexed and auto-indexed draws use a 24-bit vertex index. */
++        uint32_t vertex_index = (indices[index] + regs[A2XX_VGT_INDX_OFFSET])
++                                & 0xffffffU;
++
++        vertex[index].temporary[0][0] = vertex_index;
+         if (!a2xx_shader(context, 0, &vertex[index])) {
+             return false;
+         }
