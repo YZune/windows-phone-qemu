@@ -487,18 +487,34 @@ index 652a626..3590a26 100644
      t.constant_depth = constant_depth;
      t.needs_weights = needs_weights;
 diff --git a/src/socs/adreno_a2xx_resolve.cpp b/src/socs/adreno_a2xx_resolve.cpp
-index fa2eb5a..fb68bd0 100644
 --- a/src/socs/adreno_a2xx_resolve.cpp
 +++ b/src/socs/adreno_a2xx_resolve.cpp
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
  #include "adreno_a2xx_resolve.h"
++#include <cstring>
  #include "adreno_a2xx_dither.h"
  #include "adreno_a2xx_socs.h"
 +#include "adreno_a2xx_tiling.h"
  #include <cerfcore/boards/board_context.h>
  #include <cerfcore/core/byte_order.h>
  #include <cerfcore/core/cerf_emulator.h>
-@@ -76,17 +77,28 @@ void AdrenoA2xxResolve::Clear(const Rows& rows, AdrenoA2xxPixelWrites& out, uint
+@@ -25,6 +27,7 @@
+     table_.key = key;
+     table_.channels = bytes == 4u ? 4u : target_layout.PackedChannels();
+     const bool flip = (swap == 1u) != (target_swap_field == 1u);
++    table_.byte_copy = bytes == 4u;
+     for (unsigned i = 0; i < table_.channels; ++i) {
+         const unsigned s = flip && (i == 0u || i == 2u) ? i ^ 2u : i;
+         const uint32_t maximum = bytes == 4u ? 255u : source_layout.Maximum(s);
+@@ -42,6 +45,7 @@
+                 ? static_cast<uint8_t>(truncate_8888 ? channel * 255u
+                                                      : AdrenoA2xxApproximateDitherQuantize(channel,255u,i,0u,0u,false))
+                 : static_cast<uint8_t>(AdrenoA2xxApproximateDitherQuantize(channel,target_layout.Maximum(i),i,0u,0u,false));
++            if (table_.value[i][v] != v) table_.byte_copy = false;
+         }
+     }
+ }
+@@ -76,23 +80,49 @@
  
  void AdrenoA2xxResolve::Row(const Rows& rows, AdrenoA2xxPixelWrites& out, AdrenoA2xxPageCache& targets,
                              int y, int xl, int xr) {
@@ -532,7 +548,29 @@ index fa2eb5a..fb68bd0 100644
          const bool clear_disjoint = cleared == nullptr || rows.defer_clears ||
              cleared + size_t(run)*clear_bytes <= from || from + run_bytes <= cleared;
          if (destination && clear_disjoint) {
-@@ -104,10 +116,10 @@ void AdrenoA2xxResolve::Row(const Rows& rows, AdrenoA2xxPixelWrites& out, Adreno
+             if (cleared)
+                 for (int i = 0; i < run; ++i, cleared += clear_bytes) Clear(rows,out,cleared);
+-            for (int i = 0; i < run; ++i, from += bytes, destination += bytes) Pixel(rows,from,destination);
++            if (bytes == 4u && table_.byte_copy && rows.target_mask == 15u) {
++                // This run stays within one source row and one mapped destination group.
++                if (table_.source[0] == 0u) {
++                    std::memcpy(destination, from, run_bytes);
++                } else {
++                    for (int i = 0; i < run; ++i, from += 4, destination += 4) {
++                        destination[0] = from[2];
++                        destination[1] = from[1];
++                        destination[2] = from[0];
++                        destination[3] = from[3];
++                    }
++                }
++            } else {
++                for (int i = 0; i < run; ++i, from += bytes, destination += bytes)
++                    Pixel(rows,from,destination);
++            }
+             out.written += uint64_t(run);
+             x += run;
+             continue;
+@@ -104,10 +134,10 @@
                  Clear(rows,out,cleared);
                  cleared += clear_bytes;
              }
@@ -570,3 +608,662 @@ index 70680c2..fcf0045 100644
      uint32_t DestColorInfo() const { return (dest_info_ & 0x300u) << 1; }
      uint32_t ColorMask() const { return (dest_info_ >> 14) & 15u; }
      uint32_t OffsetX() const { return dest_offset_ & 8191u; }
+diff --git a/src/socs/adreno_a2xx_pixel_stage.cpp b/src/socs/adreno_a2xx_pixel_stage.cpp
+--- a/src/socs/adreno_a2xx_pixel_stage.cpp
++++ b/src/socs/adreno_a2xx_pixel_stage.cpp
+@@ -103,8 +103,11 @@
+         resolver_->Prepare(t.format,t.swap,t.target_swap,t.truncate_8888,t.bytes,*t.source_layout,*t.target_layout);
+     first_row_ = t.top & ~1;
+     quad_rows_ = uint32_t(t.bottom - first_row_ + 1) / 2u;
+-    bands_ = uint64_t(t.right - t.left) * uint64_t(t.bottom - t.top) < kBandedPixels ? 1u :
+-        (std::min)(quad_rows_, workers_->Lanes() * kBandsPerLane);
++    // Short copies and depth clears finish before dispatching the
++    // worker pool pays for itself. Keep fragmented shader draws parallel.
++    const uint64_t pixels = uint64_t(t.right - t.left) * uint64_t(t.bottom - t.top);
++    const uint64_t threshold = t.resolve || t.depth_only ? 8192u : kBandedPixels;
++    bands_ = pixels < threshold ? 1u : (std::min)(quad_rows_, workers_->Lanes() * kBandsPerLane);
+     if (band_pixels_.size() < bands_) band_pixels_.resize(bands_);
+     if (band_fragments_.size() < bands_) band_fragments_.resize(bands_);
+     if (band_texels_.size() < bands_) band_texels_.resize(bands_);
+@@ -218,7 +221,8 @@
+                                                   : (uint64_t(y+offset_y)*target_pitch+x+offset_x)*bytes;
+         auto write_color = [&](uint8_t* const destination) {
+         std::array<uint8_t,4> old_pixel{};
+-        AdrenoA2xxCopyPixelBytes(old_pixel.data(),destination,bytes);
++        if (t.blend || bytes != 4u || target_mask != 15u)
++            AdrenoA2xxCopyPixelBytes(old_pixel.data(),destination,bytes);
+         AdrenoA2xxPixelWrite pixel{destination,{},bytes};
+         if (target_swap) std::swap(color[0],color[2]);
+         const uint32_t mask = target_mask;
+diff --git a/src/socs/adreno_a2xx_resolve.h b/src/socs/adreno_a2xx_resolve.h
+--- a/src/socs/adreno_a2xx_resolve.h
++++ b/src/socs/adreno_a2xx_resolve.h
+@@ -42,6 +42,7 @@
+     struct Table {
+         uint32_t key = 0xFFFFFFFFu;
+         uint32_t channels = 0;
++        bool byte_copy = false;
+         std::array<uint8_t, 4> source{};
+         std::array<uint8_t, 4> source_shift{};
+         std::array<uint8_t, 4> source_maximum{};
+diff --git a/src/socs/adreno_a2xx_texture.cpp b/src/socs/adreno_a2xx_texture.cpp
+--- a/src/socs/adreno_a2xx_texture.cpp
++++ b/src/socs/adreno_a2xx_texture.cpp
+@@ -24,6 +24,45 @@
+         return values;
+     }();
+     return table;
++}
++
++// The 32x32 BGRA8 tiles used by the compositor each occupy one 4 KiB
++// page. For interior samples, use one translation for all four taps.
++bool SampleBgraTile(AdrenoA2xxMemory& memory, const AdrenoA2xxMmu& mmu, AdrenoA2xxPageCache& cache,
++                    const AdrenoA2xxTextureLevel& level, std::span<const AdrenoA2xxSampleRequest> requests,
++                    std::span<AdrenoA2xxVec4> results) {
++    if (level.mip_x || level.mip_y || level.base > UINT32_MAX || (level.base & 4095u)) return false;
++    static const auto offsets = [] {
++        std::array<uint16_t, 1024> values{};
++        for (unsigned i = 0; i < values.size(); ++i)
++            values[i] = static_cast<uint16_t>(AdrenoA2xxTiledAddress(0, 32, 4, i % 32u, i / 32u));
++        return values;
++    }();
++    const auto& unorm = UnormTable<255u>();
++    for (size_t lane = 0; lane < requests.size(); ++lane) {
++        const auto& coord = requests[lane].coordinates;
++        const double u = double(coord[0]) * level.width - 0.5;
++        const double v = double(coord[1]) * level.height - 0.5;
++        if (!(u >= 0 && u < level.width - 1u && v >= 0 && v < level.height - 1u)) return false;
++        const uint32_t x = static_cast<uint32_t>(u), y = static_cast<uint32_t>(v);
++        if ((x & 31u) == 31u || (y & 31u) == 31u) return false;
++        const uint64_t tile = uint64_t(y >> 5) * (level.pitch >> 5) + (x >> 5);
++        const uint8_t* page = memory.CachedRead(cache, level.base + tile * 4096u, 4096u, mmu);
++        if (!page) return false;
++        const unsigned i = (y & 31u) * 32u + (x & 31u);
++        const uint8_t* a = page + offsets[i];
++        const uint8_t* b = page + offsets[i + 1u];
++        const uint8_t* c = page + offsets[i + 32u];
++        const uint8_t* d = page + offsets[i + 33u];
++        const float fx = static_cast<float>(u - x), fy = static_cast<float>(v - y);
++        auto sample = [&](unsigned ch) {
++            if (a[ch] == b[ch] && a[ch] == c[ch] && a[ch] == d[ch]) return unorm[a[ch]];
++            return AdrenoA2xxLerp(AdrenoA2xxLerp(unorm[a[ch]], unorm[b[ch]], fx),
++                                  AdrenoA2xxLerp(unorm[c[ch]], unorm[d[ch]], fx), fy);
++        };
++        results[lane] = {sample(2), sample(1), sample(0), sample(3)};
++    }
++    return true;
+ }
+ 
+ }
+@@ -153,6 +192,10 @@
+     for (unsigned c = 0; c < 4; ++c) swizzles[c] = (state[3] >> (1u + c * 3u)) & 7u;
+     bool swizzles_checked = false;
+     auto& memory = emu_.Get<AdrenoA2xxMemory>();
++    if (texels && sample_fetch && !mipmapped && tiled && !cube && format == 6u && mag == 1u &&
++        (instruction[0] & (1u << 25)) == 0 && clamp_x == 2u && clamp_y == 2u &&
++        swizzles == std::array<uint32_t, 4>{2, 1, 0, 3} &&
++        SampleBgraTile(memory, mmu_config, *texels, layout.Level(0, 0), requests, results)) return;
+     const size_t count = requests.size();
+     using LaneValues   = std::array<float, 4>;
+     using LaneChannels = std::array<LaneValues, 4>;
+diff --git a/src/socs/adreno_a2xx_shader_sequencer.cpp b/src/socs/adreno_a2xx_shader_sequencer.cpp
+--- a/src/socs/adreno_a2xx_shader_sequencer.cpp
++++ b/src/socs/adreno_a2xx_shader_sequencer.cpp
+@@ -1,9 +1,12 @@
+ #include "adreno_a2xx_shader_sequencer.h"
+ #include "adreno_a2xx_shader.h"
++#include "adreno_a2xx_texture.h"
+ #include "adreno_a2xx_socs.h"
+ #include <cerfcore/boards/board_context.h>
+ #include <cerfcore/core/cerf_emulator.h>
+ #include <algorithm>
++#include <cmath>
++#include <limits>
+ #include <vector>
+ 
+ namespace cerfcore {
+@@ -41,6 +44,43 @@
+         state.texture_gradients_x = {};
+         state.texture_gradients_y = {};
+         state.loop_address = 0;
++    }
++    // The compositor uses two exact fetch/export pairs with only LOD 0.
++    // MAXv R2,R2 copies the sample. MULv R0.zzzw,R1 modulates it.
++    // Keep all other vector, scalar, predicated and mipmapped programs
++    // on the normal sequencer.
++    if (program.pixel && program.straight_steps.size() == 2u &&
++        (program.straight_steps[0] & kAdrenoA2xxStraightFetch) &&
++        !(program.straight_steps[1] & kAdrenoA2xxStraightFetch)) {
++        const auto& fetch = program.alu[program.straight_steps[0] & ~kAdrenoA2xxStraightFetch];
++        const auto& color = program.alu[program.straight_steps[1]];
++        const bool copy = fetch.words == std::array<uint32_t, 3>{0x90002001u, 0x1f1ff688u, 0x80004000u} &&
++                          color.words == std::array<uint32_t, 3>{0xc80f8000u, 0x08000000u, 0xe2020200u};
++        const bool modulate = fetch.words == std::array<uint32_t, 3>{0x90001001u, 0x1f1ff688u, 0x80004000u} &&
++                              color.words == std::array<uint32_t, 3>{0xc80f8000u, 0x08060000u, 0xe1000101u};
++        if ((copy || modulate) && fetch.texture_resolved && fetch.texture_state[4] == 0u) {
++            std::array<AdrenoA2xxSampleRequest, 4> requests{};
++            std::array<AdrenoA2xxVec4, 4> colors{};
++            for (size_t i = 0; i < states.size(); ++i) requests[i].coordinates = states[i].registers[0];
++            emu_.Get<AdrenoA2xxTexture>().SampleLanes(regs, config, texels, &fetch.texture_state,
++                                                      0u, fetch.words, requests, colors);
++            if (modulate) {
++                // Legacy ALU multiply treats zero and subnormal inputs as +0.
++                constexpr float normal = std::numeric_limits<float>::min();
++                for (size_t lane = 0; lane < states.size(); ++lane) {
++                    for (unsigned ch = 0; ch < 4u; ++ch) {
++                        const float a = states[lane].registers[0][ch == 3u ? 3u : 2u];
++                        float& b = colors[lane][ch];
++                        b = (std::abs(a) < normal || std::abs(b) < normal) ? 0.0f : a * b;
++                    }
++                }
++            }
++            for (size_t i = 0; i < states.size(); ++i) {
++                states[i].exports[0] = colors[i];
++                states[i].export_mask = 1u;
++            }
++            return;
++        }
+     }
+     std::array<bool, 4>  predicate{};
+     std::array<float, 4> previous{};
+diff --git a/src/peripherals/atmel_mxt224e/atmel_mxt224e.cpp b/src/peripherals/atmel_mxt224e/atmel_mxt224e.cpp
+--- a/src/peripherals/atmel_mxt224e/atmel_mxt224e.cpp
++++ b/src/peripherals/atmel_mxt224e/atmel_mxt224e.cpp
+@@ -31,6 +31,16 @@
+ constexpr uint8_t kStatusReset  = 0x80u;
+ constexpr uint8_t kStatusCfgErr = 0x08u;
+ 
++constexpr uint8_t kPress = kMxtT9Detect | 0x40u;
++constexpr uint8_t kMotion = kMxtT9Detect | 0x10u;
++constexpr uint8_t kRelease = 0x20u;
++constexpr int64_t kDeferredMoveNs = 8'000'000;
++constexpr int64_t kDeferredEdgeNs = 16'000'000;
++constexpr size_t kPanSamples = 4u;
++constexpr size_t kMaxDeferred = 63u; // 32 full taps including the pending press
++constexpr uint8_t kHasDeferred = 0x80u;
++static_assert(kMxtReportIdCount < kHasDeferred);
++
+ constexpr uint8_t  kChgHigh       = 2u;
+ constexpr uint16_t kT9Offset      = kMxtT9Ctrl - kMxtNvmStart;
+ constexpr uint16_t kT9XOrigin     = kMxtT9XOrigin - kMxtNvmStart;
+@@ -42,6 +52,10 @@
+ void AtmelMxt224e::OnReady() {
+     BuildInfoBlock();
+     auto& clock   = emu_.Get<GuestCycleClock>();
++    touch_event_ = clock.Add([this] {
++        touch_due_ns_ = 0;
++        DriveChg();
++    });
+     cfgerr_event_ = clock.Add([this] {
+         cfgerr_armed_ = false;
+         if (!cfgerr_) return;
+@@ -55,6 +69,7 @@
+     });
+     clock.RegisterRateListener([this] {
+         auto& c = emu_.Get<GuestCycleClock>();
++        if (touch_due_ns_) c.Arm(touch_event_, c.CycleAtNs(touch_due_ns_));
+         if (cfgerr_armed_) c.Arm(cfgerr_event_, c.CycleAtNs(cfgerr_due_ns_));
+     });
+     emu_.Get<GuestCpuReset>().RegisterResetReleaseListener([this] { DriveChg(); });
+@@ -76,21 +91,32 @@
+     cerf::le::Put24(&info_[at], AtmelMxt224eNvm::Crc24(std::span<const uint8_t>(info_.data(), kMxtTableEnd)));
+ }
+ 
++void AtmelMxt224e::CancelTouchDelay() {
++    if (touch_due_ns_) emu_.Get<GuestCycleClock>().Disarm(touch_event_);
++    touch_due_ns_ = 0;
++}
++
++void AtmelMxt224e::ResetReports() {
++    CancelTouchDelay();
++    queued_ = 0u;
++    head_offered_ = false;
++    for (auto& queue : deferred_) queue.clear();
++}
++
+ void AtmelMxt224e::PowerOn() {
++    ResetReports();
+     ram_ = emu_.Get<AtmelMxt224eNvm>().Bytes();
+     auto& checks = emu_.Get<AtmelMxt224eConfigChecks>();
+     checks.RequireModeled(ram_);
+     active_mode_    = Config(kMxtT46Mode);
+     status_pending_ = false;
+     t6_.fill(0u);
+-    queued_         = 0u;
+     current_.fill(0u);
+     pointer_        = 0u;
+     cursor_         = 0u;
+     address_bytes_  = 0u;
+     wrote_          = false;
+     t6_written_     = false;
+-    head_offered_   = false;
+     chg_held_high_  = false;
+     status_one_off_ = kStatusReset;
+     if (cfgerr_armed_) emu_.Get<GuestCycleClock>().Disarm(cfgerr_event_);
+@@ -112,10 +138,9 @@
+     if (asserted == in_reset_) return;
+     in_reset_ = asserted;
+     if (asserted) {
++        ResetReports();
+         if (cfgerr_armed_) emu_.Get<GuestCycleClock>().Disarm(cfgerr_event_);
+         cfgerr_armed_ = false;
+-        queued_       = 0u;
+-        head_offered_ = false;
+         emu_.Get<AtmelMxt224eTouchscreen>().ResetTouch();
+         DriveChg();
+         return;
+@@ -305,48 +330,103 @@
+     Message msg{};
+     msg[0] = static_cast<uint8_t>(status_one_off_ | (cfgerr_ ? kStatusCfgErr : 0u));
+     cerf::le::Put24(&msg[1], emu_.Get<AtmelMxt224eNvm>().Checksum());
+-    Post(kMxtReportIdT6, msg, false);
++    Post(kMxtReportIdT6, msg);
+ }
+ 
+ void AtmelMxt224e::PostTouch(uint8_t touch, const Message& data) {
+-    Post(static_cast<uint8_t>(kMxtReportIdT9First + touch), data, true);
++    Post(static_cast<uint8_t>(kMxtReportIdT9First + touch), data);
+     DriveChg();
+ }
+ 
+-void AtmelMxt224e::Post(uint8_t report_id, const Message& data, bool merge_events) {
++void AtmelMxt224e::Post(uint8_t report_id, const Message& data) {
+     Message&   slot    = pending_[report_id - 1u];
+     const auto end     = order_.begin() + queued_;
+     const bool pending = std::find(order_.begin(), end, report_id) != end;
+-    if (pending && merge_events) {
+-        const uint8_t events = static_cast<uint8_t>((slot[0] | data[0]) & static_cast<uint8_t>(~kMxtT9Detect));
+-        slot    = data;
+-        slot[0] = static_cast<uint8_t>(events | (data[0] & kMxtT9Detect));
++    if (pending && report_id >= kMxtReportIdT9First) {
++        // T44 advertises one report per ID. If the guest is late servicing
++        // CHG, merging PRESS, MOVE and RELEASE would turn a whole drag into
++        // a single report at lift-off. Hold each boundary until a T5 read.
++        DeferTouch(deferred_[report_id - 1u], data);
+     } else {
+         slot = data;
+         if (!pending) order_[queued_++] = report_id;
+     }
+ }
+ 
++void AtmelMxt224e::DeferTouch(std::vector<Message>& queue, const Message& data) {
++    // Retain the initial pan samples and the newest position for each
++    // gesture. Do not replay an entire backlog of stale motion.
++    if (data[0] == kMotion && queue.size() >= kPanSamples &&
++        std::all_of(queue.end() - kPanSamples, queue.end(),
++                    [](const Message& m) { return m[0] == kMotion; })) {
++        queue.back() = data;
++        return;
++    }
++    if (queue.size() == kMaxDeferred) {
++        // If the reader has stopped, discard a whole unopened contact.
++        // Dropping just its motion could turn a drag into a tap.
++        auto first = std::find_if(queue.begin(), queue.end(),
++                                  [](const Message& m) { return m[0] == kPress; });
++        auto last = std::find_if(first, queue.end(),
++                                 [](const Message& m) { return m[0] == kRelease; });
++        if (last != queue.end()) {
++            queue.erase(first, last + 1);
++        } else {
++            // REPORTALL or a configuration suppressing contact edges.
++            queue.erase(queue.begin() + (queue.front()[0] == kRelease));
++        }
++    }
++    queue.push_back(data);
++}
++
+ void AtmelMxt224e::PopHead() {
++    // A polling reader may consume the next payload before CHG is due.
++    if (touch_due_ns_) CancelTouchDelay();
+     const uint8_t report_id = order_[0];
+     current_                = pending_[report_id - 1u];
+     std::copy(order_.begin() + 1, order_.begin() + queued_, order_.begin());
+     --queued_;
++    auto& queue = deferred_[report_id - 1u];
++    if (!queue.empty()) {
++        pending_[report_id - 1u] = queue.front();
++        queue.erase(queue.begin());
++        order_[queued_++] = report_id;
++        // Separate CHG notifications when T5 would otherwise drain a
++        // delayed press and lift faster than the guest input scan.
++        if (touch_event_ && queued_ == 1u) {
++            auto& clock = emu_.Get<GuestCycleClock>();
++            const bool motion = pending_[report_id - 1u][0] == kMotion;
++            touch_due_ns_ = clock.NowNs() + (motion ? kDeferredMoveNs : kDeferredEdgeNs);
++            clock.Arm(touch_event_, clock.CycleAtNs(touch_due_ns_));
++        }
++    }
+     if (report_id == kMxtReportIdT6) status_one_off_ = 0u;
+     if ((Config(kMxtT18Ctrl) & kMxtT18Mode) == 0u) chg_held_high_ = true;
+     DriveChg();
+ }
+ 
+-void AtmelMxt224e::DriveChg() {
+-    if (in_reset_) {
+-        chg_listeners_.Call(true);
+-        return;
+-    }
++bool AtmelMxt224e::ChgHigh() const {
++    if (in_reset_) return true;
+     const uint8_t command = Config(kMxtT18Command);
+-    bool          high    = queued_ == 0u || chg_held_high_;
++    bool          high    = queued_ == 0u || chg_held_high_ || (touch_due_ns_ && queued_ == 1u);
+     if (command == kChgHigh) high = true;
+     if (command == kMxtT18ChgLow) high = false;
+-    chg_listeners_.Call(high);
++    return high;
++}
++
++void AtmelMxt224e::DriveChg() {
++    chg_listeners_.Call(ChgHigh());
++}
++
++bool AtmelMxt224e::TouchIrqPending() const {
++    if (!queued_ || ChgHigh()) return false;
++    for (uint8_t i = 0; i < queued_; ++i) {
++        const uint8_t id = order_[i];
++        if (id < kMxtReportIdT9First) continue;
++        const uint8_t status = pending_[id - 1u][0];
++        if (status == kPress || status == kMotion || status == kRelease) return true;
++    }
++    return false;
+ }
+ 
+ void AtmelMxt224e::AddChgListener(CallbackList<bool>::Callback listener) {
+@@ -364,7 +444,11 @@
+     w.Write<uint16_t>("mxt_cursor", cursor_);
+     w.Write<uint8_t>("mxt_address_low", address_low_);
+     w.Write<uint8_t>("mxt_address_bytes", address_bytes_);
+-    w.Write<uint8_t>("mxt_queued", queued_);
++    // This slave shares its state frame with other I2C devices. Extend it
++    // only when a backlog exists and leave old snapshots readable.
++    const bool backlog = touch_due_ns_ || std::any_of(
++        deferred_.begin(), deferred_.end(), [](const auto& q) { return !q.empty(); });
++    w.Write<uint8_t>("mxt_queued", queued_ | (backlog ? kHasDeferred : 0u));
+     w.Write<uint8_t>("mxt_status_one_off", status_one_off_);
+     w.Write<uint8_t>("mxt_active_mode", active_mode_);
+     w.Write<uint8_t>("mxt_wrote", wrote_ ? 1u : 0u);
+@@ -377,6 +461,13 @@
+     w.Write<uint8_t>("mxt_status_pending", status_pending_ ? 1u : 0u);
+     w.Write<int64_t>("mxt_cfgerr_left_ns", cfgerr_due_ns_ - emu_.Get<GuestCycleClock>().NowNs());
+     emu_.Get<AtmelMxt224eTouchscreen>().SaveState(w);
++    if (!backlog) return;
++    const int64_t delay = touch_due_ns_ ? touch_due_ns_ - emu_.Get<GuestCycleClock>().NowNs() : 0;
++    w.Write<int64_t>("mxt_touch_delay", delay);
++    for (const auto& queue : deferred_) {
++        w.Write<uint8_t>("mxt_deferred", static_cast<uint8_t>(queue.size()));
++        if (!queue.empty()) w.WriteBytes("mxt_deferred_data", queue.data(), queue.size() * sizeof(Message));
++    }
+ }
+ 
+ void AtmelMxt224e::RestoreState(StateReader& r) {
+@@ -393,6 +484,12 @@
+     r.Read("mxt_address_low", address_low_);
+     r.Read("mxt_address_bytes", address_bytes_);
+     r.Read("mxt_queued", queued_);
++    const bool backlog = (queued_ & kHasDeferred) != 0u;
++    queued_ &= ~kHasDeferred;
++    if (queued_ > order_.size()) r.Reject("atmel mxt224e: invalid T44 count");
++    for (uint8_t i = 0; i < queued_; ++i) {
++        if (!order_[i] || order_[i] > kMxtReportIdCount) r.Reject("atmel mxt224e: invalid T5 ID");
++    }
+     r.Read("mxt_status_one_off", status_one_off_);
+     r.Read("mxt_active_mode", active_mode_);
+     r.Read("mxt_wrote", flag);
+@@ -414,10 +511,22 @@
+     r.Read("mxt_cfgerr_left_ns", left_ns);
+     cfgerr_due_ns_ = emu_.Get<GuestCycleClock>().NowNs() + left_ns;
+     emu_.Get<AtmelMxt224eTouchscreen>().RestoreState(r);
++    int64_t delay = 0;
++    if (backlog) r.Read("mxt_touch_delay", delay);
++    if (delay > kDeferredEdgeNs) r.Reject("atmel mxt224e: invalid touch delay");
++    touch_due_ns_ = delay > 0 ? emu_.Get<GuestCycleClock>().NowNs() + delay : 0;
++    for (auto& queue : deferred_) {
++        uint8_t count = 0u;
++        if (backlog) r.Read("mxt_deferred", count);
++        if (count > kMaxDeferred) r.Reject("atmel mxt224e: too many queued touches");
++        queue.resize(count);
++        if (count) r.ReadBytes("mxt_deferred_data", queue.data(), count * sizeof(Message));
++    }
+ }
+ 
+ void AtmelMxt224e::PostRestore() {
+     auto& clock = emu_.Get<GuestCycleClock>();
++    if (touch_due_ns_) clock.Arm(touch_event_, clock.CycleAtNs(touch_due_ns_));
+     if (cfgerr_armed_) clock.Arm(cfgerr_event_, clock.CycleAtNs(cfgerr_due_ns_));
+     emu_.Get<AtmelMxt224eTouchscreen>().PostRestore();
+     DriveChg();
+diff --git a/src/peripherals/atmel_mxt224e/atmel_mxt224e.h b/src/peripherals/atmel_mxt224e/atmel_mxt224e.h
+--- a/src/peripherals/atmel_mxt224e/atmel_mxt224e.h
++++ b/src/peripherals/atmel_mxt224e/atmel_mxt224e.h
+@@ -7,6 +7,7 @@
+ 
+ #include <array>
+ #include <cstdint>
++#include <vector>
+ 
+ namespace cerfcore {
+ 
+@@ -36,6 +37,7 @@
+     uint8_t  Config(uint16_t addr) const { return ram_[addr - kMxtNvmStart]; }
+     uint16_t ConfigRange(uint16_t addr) const;
+     bool     TouchscreenScanning() const;
++    bool     TouchIrqPending() const;
+     void     PostTouch(uint8_t touch, const Message& data);
+ 
+     virtual bool XLinesFollowSurfaceY() const = 0;
+@@ -56,8 +58,12 @@
+     void     UpdateConfigError();
+     void     ReportStatus();
+     void     PostStatus();
+-    void     Post(uint8_t report_id, const Message& data, bool merge_events);
++    void     Post(uint8_t report_id, const Message& data);
++    static void DeferTouch(std::vector<Message>& queue, const Message& data);
+     void     PopHead();
++    void     CancelTouchDelay();
++    void     ResetReports();
++    bool     ChgHigh() const;
+     void     DriveChg();
+     void     ArmConfigErrorRepeat();
+ 
+@@ -68,8 +74,11 @@
+     std::array<Message, kMxtReportIdCount>   pending_{};
+     static_assert(sizeof(std::array<Message, kMxtReportIdCount>) == kMxtReportIdCount * kMxtMessageBytes);
+     std::array<uint8_t, kMxtReportIdCount>   order_{};
++    std::array<std::vector<Message>, kMxtReportIdCount> deferred_{};
+     Message                                  current_{};
+     CallbackList<bool>                       chg_listeners_;
++    GuestCycleClock::Event*                  touch_event_     = nullptr;
++    int64_t                                  touch_due_ns_    = 0;
+     GuestCycleClock::Event*                  cfgerr_event_    = nullptr;
+     int64_t                                  cfgerr_due_ns_   = 0;
+     uint16_t                                 pointer_         = 0u;
+diff --git a/src/core/parallel_jobs.cpp b/src/core/parallel_jobs.cpp
+--- a/src/core/parallel_jobs.cpp
++++ b/src/core/parallel_jobs.cpp
+@@ -42,11 +42,12 @@
+ }
+ 
+ void ParallelJobs::Pull(Batch& batch) {
+-    for (uint32_t index = batch.next.fetch_add(1u); index < batch.jobs; index = batch.next.fetch_add(1u)) {
+-        std::exception_ptr failure = Execute(batch, index);
+-        const std::lock_guard<std::mutex> lock(mutex_);
+-        batch.failures[index] = std::move(failure);
+-        if (++batch.finished == batch.jobs) idle_.notify_all();
++    for (;;) {
++        const uint32_t index = batch.next.fetch_add(1u, std::memory_order_relaxed);
++        if (index >= batch.jobs) return;
++        // Each index has one writer. A worker releases mutex_ after its
++        // last job, before Run can inspect the completed failure slots.
++        if (auto failure = Execute(batch, index)) batch.failures[index] = std::move(failure);
+     }
+ }
+ 
+@@ -68,7 +69,7 @@
+         Pull(*batch);
+         {
+             const std::lock_guard<std::mutex> lock(mutex_);
+-            --batch->busy;
++            if (--batch->busy != 0u) continue;
+         }
+         idle_.notify_all();
+     }
+@@ -96,7 +97,9 @@
+     std::exception_ptr failure;
+     {
+         std::unique_lock<std::mutex> lock(mutex_);
+-        idle_.wait(lock, [&] { return batch.finished == batch.jobs && batch.busy == 0u; });
++        // Pull has exhausted the index range. Only workers already
++        // counted in busy can still be executing a job from this batch.
++        idle_.wait(lock, [&] { return batch.busy == 0u; });
+         batches_.erase(std::find(batches_.begin(), batches_.end(), &batch));
+         for (const auto& candidate : batch.failures) if (candidate) { failure = candidate; break; }
+     }
+diff --git a/src/core/parallel_jobs.h b/src/core/parallel_jobs.h
+--- a/src/core/parallel_jobs.h
++++ b/src/core/parallel_jobs.h
+@@ -28,7 +28,6 @@
+         const std::function<void(uint32_t)>* job = nullptr;
+         uint32_t                             jobs = 0;
+         std::atomic<uint32_t>                next{0};
+-        uint32_t                             finished = 0;
+         uint32_t                             busy = 0;
+         std::vector<std::exception_ptr>      failures;
+     };
+diff --git a/src/socs/msm8255/msm8255_dem_master.cpp b/src/socs/msm8255/msm8255_dem_master.cpp
+--- a/src/socs/msm8255/msm8255_dem_master.cpp
++++ b/src/socs/msm8255/msm8255_dem_master.cpp
+@@ -50,6 +50,7 @@
+ 
+ constexpr uint32_t kWakeupReasonRpc   = 0x01u;
+ constexpr uint32_t kWakeupReasonInt   = 0x02u;
++constexpr uint32_t kWakeupReasonGpio  = 0x04u;
+ constexpr uint32_t kWakeupReasonTimer = 0x08u;
+ constexpr int64_t  kSleepClockHz      = 32768;
+ constexpr int64_t  kNsPerSecond       = 1000000000;
+@@ -192,6 +193,11 @@
+     Deliver(kWakeupReasonInt, pending);
+ }
+ 
++void Msm8255DemMaster::WakeForGpio() {
++    if (episode_ == Episode::None || woken_) return;
++    Deliver(kWakeupReasonGpio, 0u);
++}
++
+ void Msm8255DemMaster::WakeForRpc(uint32_t prog, uint32_t proc, const PortName& port) {
+     if (episode_ == Episode::None || woken_) return;
+     auto&          mem  = emu_.Get<EmulatedMemory>();
+diff --git a/src/socs/msm8255/msm8255_dem_master.h b/src/socs/msm8255/msm8255_dem_master.h
+--- a/src/socs/msm8255/msm8255_dem_master.h
++++ b/src/socs/msm8255/msm8255_dem_master.h
+@@ -29,6 +29,7 @@
+ 
+     bool Answer(uint32_t smsm_state_pa);
+     void WakeSourceRaised(uint32_t source);
++    void WakeForGpio();
+     void WakeForRpc(uint32_t prog, uint32_t proc, const PortName& port);
+ 
+     void SaveState(StateWriter& w);
+diff --git a/src/lcd/plane_fetch.cpp b/src/lcd/plane_fetch.cpp
+--- a/src/lcd/plane_fetch.cpp
++++ b/src/lcd/plane_fetch.cpp
+@@ -54,6 +54,17 @@
+     const uint32_t w = src.w, h = src.h, sx = src.x, sy = src.y;
+     out.resize(size_t(w) * h);
+     if (l.planes == kPlanesInterleaved) {
++        // Lumia 800 scanout has one four-byte unit per pixel. Decode
++        // whole rows with fixed byte offsets instead of interpreting the
++        // component masks again at every pixel.
++        constexpr std::array<uint32_t, 4> order{1, 0, 2, 3};
++        constexpr std::array<uint32_t, 4> shifts{0, 8, 16, 24};
++        constexpr std::array<uint32_t, 4> widths{8, 8, 8, 8};
++        constexpr std::array<uint32_t, 4> all{kPlaneEveryPixel, kPlaneEveryPixel,
++                                               kPlaneEveryPixel, kPlaneEveryPixel};
++        const bool direct = !l.tiled && !l.chroma_h && !l.chroma_v && l.unit == 4 &&
++                            l.elements == 4 && l.component == order && l.shift == shifts &&
++                            l.bits == widths && l.pixel == all;
+         const uint32_t ux0   = sx >> l.chroma_h;
+         const uint32_t units = ((sx + w - 1u) >> l.chroma_h) - ux0 + 1u;
+         auto& jobs = emu_.Get<ParallelJobs>();
+@@ -66,6 +77,14 @@
+             for (uint32_t y = static_cast<uint32_t>(uint64_t(h) * index / bands); y < y_end; ++y) {
+                 read(src.base[0] + (sy + y) * src.stride[0] + ux0 * l.unit, row.data(),
+                      static_cast<uint32_t>(row.size()));
++                if (direct) {
++                    auto* dst = out.data() + size_t(y) * w;
++                    const auto* p = row.data();
++                    for (uint32_t x = 0; x < w; ++x, p += 4) {
++                        dst[x] = {p[1], p[0], p[2], l.alpha ? p[3] : kPlaneAlphaOpaque};
++                    }
++                    continue;
++                }
+                 for (uint32_t x = 0; x < w; ++x) {
+                     const uint32_t px = sx + x;
+                     out[size_t(y) * w + x] =
+diff --git a/src/socs/adreno_a2xx_triangle_edges.h b/src/socs/adreno_a2xx_triangle_edges.h
+--- a/src/socs/adreno_a2xx_triangle_edges.h
++++ b/src/socs/adreno_a2xx_triangle_edges.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include <array>
++#include <cmath>
+ 
+ namespace cerfcore {
+ 
+@@ -31,26 +32,40 @@
+         xl = left;
+         xr = right;
+         for (unsigned e = 0; e < 3u && xl < xr; ++e) {
+-            const double slope = -(points_[kEdgePoints[e][1]].y - points_[kEdgePoints[e][0]].y) * sign_;
++            const Vertex& a = points_[kEdgePoints[e][0]];
++            const Vertex& b = points_[kEdgePoints[e][1]];
++            const double slope = (a.y - b.y) * sign_;
+             if (slope == 0.0) {
+                 if (!EdgePasses(e,xl,y)) xr = xl;
+-            } else if (slope > 0.0) {
+-                if (!EdgePasses(e,xr-1,y)) { xr = xl; continue; }
+-                int lo = xl, hi = xr - 1;
+-                while (lo < hi) {
+-                    const int mid = lo + (hi - lo) / 2;
+-                    if (EdgePasses(e,mid,y)) hi = mid; else lo = mid + 1;
++                continue;
++            }
++            const bool entering = slope > 0.0;
++            if (!EdgePasses(e,entering ? xr-1 : xl,y)) {
++                xr = xl;
++                continue;
++            }
++            if (EdgePasses(e,entering ? xl : xr-1,y)) continue;
++
++            // Find the first change in coverage. A non-horizontal edge includes
++            // its boundary on entry and excludes it on exit.
++            int lo = xl + 1, hi = xr - 1;
++            if (hi - lo >= 6) {
++                // Check both neighbors with the original top-left rule. Near
++                // a pixel center keep the search if rounding changed the cut.
++                const double at = a.x + (b.x - a.x) * (y + 0.5 - a.y) / (b.y - a.y) - 0.5;
++                if (at > xl && at <= hi) {
++                    const int cut = static_cast<int>(std::ceil(at));
++                    if (EdgePasses(e,cut,y) == entering && EdgePasses(e,cut-1,y) != entering)
++                        lo = hi = cut;
+                 }
+-                xl = lo;
+-            } else {
+-                if (!EdgePasses(e,xl,y)) { xr = xl; continue; }
+-                int lo = xl, hi = xr - 1;
+-                while (lo < hi) {
+-                    const int mid = lo + (hi - lo + 1) / 2;
+-                    if (EdgePasses(e,mid,y)) lo = mid; else hi = mid - 1;
+-                }
+-                xr = lo + 1;
+             }
++            while (lo < hi) {
++                const int mid = lo + (hi - lo) / 2;
++                if (EdgePasses(e,mid,y) == entering) hi = mid;
++                else lo = mid + 1;
++            }
++            if (entering) xl = lo;
++            else xr = lo;
+         }
+     }
+ 

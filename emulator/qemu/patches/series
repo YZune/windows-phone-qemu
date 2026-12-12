@@ -21,4 +21,5 @@ a2xx-vertex-index-offset.patch
 cocoa-phone-touch.patch
 lumia820-hid-level.patch
 lumia820-panel-wake.patch
+lumia800-timer-read.patch
 qcdx-tablet-contact.patch

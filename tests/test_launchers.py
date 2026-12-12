@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -64,6 +65,39 @@ class LauncherTests(unittest.TestCase):
                 result = self.invoke(entry + ".command", check=False)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(str(self.root / "guest/firmware" / folder / "boot.esco"), result.stderr)
+
+    def test_lumia800_saved_window_timing(self):
+        for name in ("qemu-system-arm-wp", "wp7-lumia800-peripherals/cerf-peripherals",
+                     "wp7-lumia800-peripherals/db.json"):
+            path = self.root / "runtime" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        for suffix in ("", "-8773"):
+            rom = self.root / "guest/firmware" / ("lumia800-wp7" + suffix)
+            rom.mkdir(parents=True)
+            for file in ("boot.esco", "userdata-erase.esco", "handoff.bin"):
+                (rom / file).touch()
+            saved = self.root / "runs" / ("wp7-lumia800-retail" + suffix)
+            saved.mkdir(parents=True)
+            (saved / "emmc.img").touch()
+        # Stop at the launch boundary, before opening the peripheral socket.
+        capture = ("import launch; launch.launch = lambda run, display, shift, *rest: "
+                   "print(display, shift); launch.main()")
+        for build, opts, expected in [
+            ("8773", (), "cocoa 3"),
+            ("8773", ("--headless",), "none 4"),
+            ("8773", ("--fresh",), "cocoa 4"),
+            ("8773", ("--icount-shift", "0"), "cocoa 0"),
+            ("8862", (), "cocoa 3"),
+            ("8862", ("--headless",), "none 4"),
+            ("8862", ("--fresh",), "cocoa 4"),
+            ("8862", ("--icount-shift", "4"), "cocoa 4"),
+        ]:
+            with self.subTest(build=build, opts=opts):
+                result = subprocess.run([sys.executable, "-c", capture, "--os-build", build, *opts],
+                                        cwd=self.root / "emulator/lumia800", capture_output=True,
+                                        text=True, check=True, timeout=10)
+                self.assertEqual(result.stdout.splitlines()[-1], expected)
 
     def install_wp8_fixtures(self):
         for name in ("runtime/pc-bios/vgabios-stdvga.bin", "guest/firmware/QEMU_EFI-qcdx.fd",

@@ -37,6 +37,12 @@ enum Wp7CpuFlags {
     WP7_CPU_WAITING = 1,
 };
 
+/* Optional v4 extension. A peer that does not opt in sees the original
+ * zero reserved word and 32-bit status. Both message sizes stay fixed. */
+enum Wp7Features {
+    WP7_READ_WINDOW = 1,
+};
+
 enum Wp7Interrupt {
     WP7_IRQ = 1,
     WP7_FIQ = 2,
@@ -58,12 +64,13 @@ typedef struct Wp7Request {
     uint32_t size;
     uint32_t value;
     uint32_t cpu_flags;
-    uint32_t reserved;
+    uint32_t features;
 } Wp7Request;
 
 typedef struct Wp7Reply {
     uint64_t next_ns;
-    uint32_t status;
+    uint16_t status;
+    uint16_t stable_ns; /* Exclusive validity interval from request.time_ns */
     uint32_t interrupts;
     uint32_t vector;
     uint32_t value;

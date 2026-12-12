@@ -17,13 +17,17 @@
 #include <cerfcore/host/pointer_router.h>
 #include "socs/irq_controller.h"
 #include <cerfengine/host_request_channel.h>
+#include <cerfengine/mmio_bus_host.h>
 #include "execution/engine_bridge.h"
 #include "execution/guest_cycle_clock.h"
+#include "peripherals/atmel_mxt224e/atmel_mxt224e.h"
 #include "peripherals/peripheral_dispatcher.h"
+#include "socs/msm8255/msm8255_dem_master.h"
 #include "socs/msm8255/msm8255_modem_peer.h"
 #include "socs/msm8255/msm8255_saw.h"
 #include "socs/msm8255/msm8255_vic.h"
 
+#include <algorithm>
 #include <bit>
 #include <cerrno>
 #include <csignal>
@@ -121,6 +125,8 @@ public:
           bus_(emu.Get<PeripheralDispatcher>()),
           vic_(static_cast<Msm8255Vic&>(emu.Get<IrqController>())),
           saw_(emu.Get<Msm8255Saw>()),
+          dem_(emu.Get<Msm8255DemMaster>()),
+          touch_(emu.Get<AtmelMxt224e>()),
           modem_(emu.Get<Msm8255ModemPeer>()),
           requests_(emu.Get<EngineBridge>().Engine().Get<cerfengine::HostRequestChannel>()),
           frame_renderer_(emu.Get<FrameRenderer>()),
@@ -131,6 +137,10 @@ public:
         buttons_[WP7_BACK] = dynamic_cast<MachineButton*>(objects.Find({"back"}));
         buttons_[WP7_START] = dynamic_cast<MachineButton*>(objects.Find({"start"}));
         buttons_[WP7_SEARCH] = dynamic_cast<MachineButton*>(objects.Find({"search"}));
+        release_wake_ = clock_.Add([this] {
+            wake_pulse_ = false;
+            if (!power_down_) keyboard_.OnStockKey(0xdf, true);
+        });
         clock_.BeginExternalClock();
     }
 
@@ -153,6 +163,13 @@ public:
             while (requests_.ServicePending()) {}
             if (!Process(request, reply)) return false;
             while (requests_.ServicePending()) {}
+            // In power collapse the VIC is masked. The GPIO wake path
+            // must resume the CPU before it can read the pending T9 report.
+            // Leave screen-off input to the power-button path below.
+            if (waiting && frame_visible_ && !power_down_ && !wake_contact_ &&
+                touch_.TouchIrqPending() && frame_renderer_.HasFrame()) {
+                dem_.WakeForGpio();
+            }
             reply.next_ns = clock_.ExternalDeadline();
             reply.interrupts = vic_.ExternalInterruptFlags();
             if (waiting && (reply.interrupts || saw_.PowerUpRequested())) {
@@ -186,15 +203,18 @@ private:
                 frame_renderer_.RenderInto(frame_, WP7_FRAME_WIDTH, WP7_FRAME_HEIGHT);
                 reply.value = 1;
                 frame_visible_ = true;
+                panel_blanked_ = false;
             } else if (frame_visible_) {
                 std::memset(frame_, 0, WP7_FRAME_BYTES);
                 reply.value = 1;
                 frame_visible_ = false;
+                panel_blanked_ = true;
             }
             break;
         case WP7_BUTTON:
             if (request.address == WP7_POWER) {
-                keyboard_.OnStockKey(0xdf, request.value == 0);
+                power_down_ = request.value != 0;
+                if (!wake_pulse_) keyboard_.OnStockKey(0xdf, !power_down_);
             } else if (request.address < WP7_POWER && buttons_[request.address]) {
                 if (request.value) buttons_[request.address]->Down();
                 else buttons_[request.address]->Up();
@@ -202,6 +222,19 @@ private:
             break;
         case WP7_TOUCH: {
             const bool down = request.value != 0;
+            // Use the panel's display/sleep state, never the pixel color.
+            // Consume this contact through release even if the lock screen
+            // has appeared. A long drag must not hold the power key down.
+            if (wake_contact_ || (down && !pressed_ && panel_blanked_ && !frame_renderer_.HasFrame())) {
+                if (down && !wake_contact_ && !power_down_ && request.time_ns >= next_wake_ns_) {
+                    next_wake_ns_ = request.time_ns + 1'000'000'000;
+                    wake_pulse_ = true;
+                    keyboard_.OnStockKey(0xdf, false);
+                    clock_.Arm(release_wake_, clock_.CycleAfterNs(180'000'000));
+                }
+                wake_contact_ = down;
+                break;
+            }
             HostPointerEvent event{};
             event.kind = down == pressed_ ? HostPointerEvent::Kind::kMove :
                          down ? HostPointerEvent::Kind::kDown : HostPointerEvent::Kind::kUp;
@@ -238,6 +271,22 @@ private:
         const auto width = static_cast<MmioWidth>(request.size);
         if (request.command == WP7_READ) {
             reply.value = bus_.Read(request.address, width);
+            // The GPT counter is polled in tight loops. Its device model
+            // knows the cycle of the next tick, including the clock phase.
+            // Round both conversions down so the window never crosses it.
+            constexpr uint32_t kGptCount = 0xc0100008;
+            if ((request.features & WP7_READ_WINDOW) && request.address == kGptCount &&
+                width == MmioWidth::kWord) {
+                const uint64_t end = cerfengine::host::MmioReadStableUntil(&bus_, request.address, width);
+                const uint64_t now = clock_.Cycles();
+                if (end != UINT64_MAX && end > now) {
+                    const uint64_t until = clock_.NowNs() + clock_.CyclesToNs(end - now);
+                    if (until > request.time_ns) {
+                        reply.stable_ns = static_cast<uint16_t>(
+                            std::min<uint64_t>(until - request.time_ns, UINT16_MAX));
+                    }
+                }
+            }
         } else {
             bus_.Write(request.address, request.value, width);
         }
@@ -247,6 +296,8 @@ private:
     PeripheralDispatcher& bus_;
     Msm8255Vic& vic_;
     Msm8255Saw& saw_;
+    Msm8255DemMaster& dem_;
+    AtmelMxt224e& touch_;
     Msm8255ModemPeer& modem_;
     cerfengine::HostRequestChannel& requests_;
     FrameRenderer& frame_renderer_;
@@ -257,6 +308,12 @@ private:
     unsigned unmapped_ = 0;
     bool pressed_ = false;
     bool frame_visible_ = false;
+    bool panel_blanked_ = false;
+    bool power_down_ = false;
+    bool wake_pulse_ = false;
+    bool wake_contact_ = false;
+    uint64_t next_wake_ns_ = 0;
+    GuestCycleClock::Event* release_wake_;
 };
 
 }  // namespace

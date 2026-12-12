@@ -192,7 +192,8 @@ def main():
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--fresh", action="store_true", help="Use a new eMMC image")
     parser.add_argument("--trace-boot", action="store_true")
-    parser.add_argument("--icount-shift", type=int, default=4)
+    parser.add_argument("--icount-shift", type=int,
+                        help="Override TCG timing (3 for saved sessions in Cocoa, otherwise 4)")
     parser.add_argument("--capture-at", metavar="SECONDS", type=int, nargs="+")
     args = parser.parse_args()
     if args.capture_at and any(t <= 0 for t in args.capture_at):
@@ -214,13 +215,19 @@ def main():
     print("Based on CE Runtime Foundation - https://cerf.cx", flush=True)
     if not args.headless:
         print("窗口底部从左到右为返回（Esc）、开始（F2 或 Home）、搜索（F3）。", flush=True)
+        print("F12 模拟电源键。自动熄屏后轻点亮屏，松手后再上滑解锁。", flush=True)
     with (run / ".lock").open("w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.exit(1, f"Lumia 800 已在运行 {run}\n")
+        shift = args.icount_shift
+        if shift is None:
+            # Allow more instructions between display ticks during a drag.
+            # Keep the original timing for first boot and headless probes.
+            shift = 3 if not args.headless and (run / "emmc.img").is_file() else 4
         try:
-            launch(run, "none" if args.headless else "cocoa", args.icount_shift,
+            launch(run, "none" if args.headless else "cocoa", shift,
                    sorted(set(args.capture_at or [])), args.trace_boot, firmware)
         except KeyboardInterrupt:
             return

@@ -1,0 +1,89 @@
+diff --git a/hw/arm/lumia800-bridge.h b/hw/arm/lumia800-bridge.h
+--- a/hw/arm/lumia800-bridge.h
++++ b/hw/arm/lumia800-bridge.h
+@@ -92,12 +92,26 @@
+         .size = size,
+         .value = value,
+         .cpu_flags = waiting ? WP7_CPU_WAITING : 0,
++        .features = WP7_READ_WINDOW,
+     };
+     int64_t deadline;
+ 
+     if (s->bridge_fd < 0) {
+         return false;
+     }
++    /*
++     * The peer can mark a word read as stable until its next counter tick.
++     * Only reuse consecutive reads, strictly before the next device event.
++     * Every other request, including reset and input, is a barrier.
++     */
++    if (command == WP7_READ && size == 4 && !waiting &&
++        address == s->bridge_read_addr &&
++        request.time_ns - s->bridge_read_ns < s->bridge_read.stable_ns &&
++        request.time_ns < s->bridge_read.next_ns) {
++        *reply = s->bridge_read;
++        return true;
++    }
++    s->bridge_read.stable_ns = 0;
+     if (!searay_bridge_transfer(s->bridge_fd, &request, sizeof(request), true) ||
+         !searay_bridge_transfer(s->bridge_fd, reply, sizeof(*reply), false)) {
+         error_report("Lost the Lumia 800 peripheral process");
+@@ -105,6 +119,13 @@
+         s->bridge_fd = -1;
+         qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR, EXIT_FAILURE);
+         return false;
++    }
++
++    if (command == WP7_READ && size == 4 && !waiting &&
++        reply->stable_ns && reply->status == WP7_OK && !reply->interrupts) {
++        s->bridge_read = *reply;
++        s->bridge_read_ns = request.time_ns;
++        s->bridge_read_addr = address;
+     }
+ 
+     if (reply->interrupts & WP7_CPU_RESET) {
+diff --git a/hw/arm/lumia800-protocol.h b/hw/arm/lumia800-protocol.h
+--- a/hw/arm/lumia800-protocol.h
++++ b/hw/arm/lumia800-protocol.h
+@@ -37,6 +37,12 @@
+     WP7_CPU_WAITING = 1,
+ };
+ 
++/* Optional v4 extension. A peer that does not opt in sees the original
++ * zero reserved word and 32-bit status. Both message sizes stay fixed. */
++enum Wp7Features {
++    WP7_READ_WINDOW = 1,
++};
++
+ enum Wp7Interrupt {
+     WP7_IRQ = 1,
+     WP7_FIQ = 2,
+@@ -58,12 +64,13 @@
+     uint32_t size;
+     uint32_t value;
+     uint32_t cpu_flags;
+-    uint32_t reserved;
++    uint32_t features;
+ } Wp7Request;
+ 
+ typedef struct Wp7Reply {
+     uint64_t next_ns;
+-    uint32_t status;
++    uint16_t status;
++    uint16_t stable_ns; /* Exclusive validity interval from request.time_ns */
+     uint32_t interrupts;
+     uint32_t vector;
+     uint32_t value;
+diff --git a/hw/arm/lumia800.c b/hw/arm/lumia800.c
+--- a/hw/arm/lumia800.c
++++ b/hw/arm/lumia800.c
+@@ -89,6 +89,9 @@
+     char *bridge_shared_file;
+     int bridge_fd;
+     int64_t bridge_epoch_ns;
++    Wp7Reply bridge_read;
++    uint64_t bridge_read_ns;
++    uint32_t bridge_read_addr;
+     QEMUTimer *bridge_timer;
+     QemuConsole *bridge_console;
+     QemuInputHandlerState *bridge_input;
