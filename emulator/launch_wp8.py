@@ -83,7 +83,10 @@ def launch(args):
     command = [str(qemu), "-L", str(RUNTIME / "pc-bios"), "-name", title]
     if retail:
         machine += ",winrt-qcom-cypress-touch=on"
-        command += ["-global", "qcom-mdp4-probe.gpu-chip-id=0x02020500"]
+        # 9903 needs the retail A225 ID for Silverlight. Cyan boots to
+        # a black screen with that ID in both software and Metal modes.
+        chip_id = "0x02020500" if wp81 else "0x02020005"
+        command += ["-global", f"qcom-mdp4-probe.gpu-chip-id={chip_id}"]
         for prop in ("hid-over-i2c=on", "x-offset=0", "y-offset=0", "invert-y=off"):
             command += ["-global", f"qcom-msm8660-input.{prop}"]
         if configured and not wp81:

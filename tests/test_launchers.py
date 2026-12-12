@@ -116,6 +116,7 @@ class LauncherTests(unittest.TestCase):
         qemu, navigation, fmt, base = self.session(entry, "disk.qcow2")
         self.assertEqual((fmt, base, navigation), ("qcow2", overlay, "retail"))
         self.assertIn("shift=2", qemu)
+        self.assertIn("qcom-mdp4-probe.gpu-chip-id=0x02020005", qemu)
         qemu, navigation, fmt, base = self.session(entry, "disk.qcow2", "--fresh", "--headless")
         self.assertEqual((fmt, base.name, navigation), ("raw", "lumia820-stock.raw", None))
         self.assertNotIn("-icount", qemu)

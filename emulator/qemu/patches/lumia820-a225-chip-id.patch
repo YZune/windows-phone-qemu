@@ -1,0 +1,46 @@
+Recognize the real Adreno 225 chip ID (0x02020005) as A225.
+
+qcdxkm8960.sys assembles core.major.minor.patch from PERIPHID1[3:0],
+PERIPHID2[7:4], PATCH_RELEASE[7:0], and PATCH_RELEASE[23:16] and checks
+for 0x02020005 (2.2.0.5) to identify Adreno 225 and report 0x001000e1 to
+qcdx9um8960.dll. Without that match, qcdx9um8960.dll disables volume
+textures and D3D10Level9 downgrades the adapter from 9_3 to 9_1, which
+prevents WP8.0 Silverlight (NPCtrl.dll) from creating its D3D11 9_3
+device. Keep matching the legacy 0x020205xx value as well.
+
+diff --git a/hw/display/qcom-mdp4-probe.c b/hw/display/qcom-mdp4-probe.c
+--- a/hw/display/qcom-mdp4-probe.c
++++ b/hw/display/qcom-mdp4-probe.c
+@@ -142,8 +142,14 @@
+ #define ADRENO_PERIPHID2 0xfe8
+ #define ADRENO_PATCH_RELEASE 0x4
+ #define ADRENO_A225 0x02020500U
++#define ADRENO_A225_CHIP_ID 0x02020005U
+ #define RBBM_SOFT_RESET 0xf0
+ #define RBBM_RESET_CP (1U << 0)
++
++static bool qcom_probe_is_a225(uint32_t chip_id)
++{
++    return chip_id == ADRENO_A225_CHIP_ID || (chip_id & 0xffffff00U) == ADRENO_A225;
++}
+ 
+ /* A2xx command-processor register offsets are byte addresses here. */
+ #define CP_RB_BASE 0x700
+@@ -1113,7 +1119,7 @@
+     }
+     switch (opcode) {
+     case CP_OPCODE_SET_BIN_DATA:
+-        if ((s->gpu_chip_id & 0xffffff00U) != ADRENO_A225 ||
++        if (!qcom_probe_is_a225(s->gpu_chip_id) ||
+             count != 3 || ((payload[0] | payload[1]) & 3) || payload[2] != 1) {
+             return QCOM_CP_UNSUPPORTED;
+         }
+@@ -1124,7 +1130,7 @@
+         trace_qcom_mdp4_probe_bin_data(payload[0], payload[1], payload[2]);
+         return QCOM_CP_DONE;
+     case CP_OPCODE_DRAW_INDX: {
+-        bool a225 = (s->gpu_chip_id & 0xffffff00U) == ADRENO_A225;
++        bool a225 = qcom_probe_is_a225(s->gpu_chip_id);
+         QcomA2xxDrawContext context = {
+             .registers = regs,
+             .shader = {s->shader_instructions[0], s->shader_instructions[1]},

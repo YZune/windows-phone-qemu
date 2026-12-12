@@ -232,8 +232,10 @@ def check_pixels(qtest, images):
 
 
 if __name__ == '__main__':
-    a225 = ('-global', 'qcom-mdp4-probe.gpu-chip-id=0x02020500')
-    run_qtest(check, *a225)
+    a225 = ('-global', 'qcom-mdp4-probe.gpu-chip-id=0x02020005')
+    for profile in (a225, ('-global', 'qcom-mdp4-probe.gpu-chip-id=0x02020500')):
+        print(profile[1])
+        run_qtest(check, *profile)
     reference, fast = {}, {}
     run_qtest(lambda q: check_pixels(q, reference), *a225,
               '-global', 'qcom-mdp4-probe.fast-fragments=off',
