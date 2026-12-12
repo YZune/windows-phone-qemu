@@ -1,8 +1,20 @@
 diff --git a/hw/display/qcom-adreno-a2xx.c b/hw/display/qcom-adreno-a2xx.c
-index 634ccbd..fdfe918 100644
+index 634ccbda..15704f15 100644
 --- a/hw/display/qcom-adreno-a2xx.c
 +++ b/hw/display/qcom-adreno-a2xx.c
-@@ -900,12 +900,12 @@ static bool a2xx_resolve(QcomA2xxDrawContext *context, unsigned pitch,
+@@ -21,7 +21,11 @@
+ #include "qemu/bitops.h"
+ #include "hw/display/qcom-adreno-a2xx.h"
+ #include "trace.h"
++#ifdef __aarch64__
++#include <arm_neon.h>
++#endif
+ #ifdef CONFIG_DARWIN
++#include <dispatch/dispatch.h>
+ #include "qcom-adreno-metal.h"
+ #endif
+ 
+@@ -900,12 +904,12 @@ static bool a2xx_resolve(QcomA2xxDrawContext *context, unsigned pitch,
      return true;
  }
  
@@ -20,7 +32,7 @@ index 634ccbd..fdfe918 100644
  {
      const uint32_t *prog = c->shader[1];
      unsigned words = c->shader_words[1], stage = 0, sampled_reg = 0;
-@@ -965,11 +965,10 @@ static bool a2xx_edge_inside(const A2xxCoverageEdge *e, double x, double y)
+@@ -965,11 +969,10 @@ static bool a2xx_edge_inside(const A2xxCoverageEdge *e, double x, double y)
      return value > 0 || (value == 0 && e->inclusive);
  }
  
@@ -36,10 +48,45 @@ index 634ccbd..fdfe918 100644
  {
      int lo = left, hi = right;
      for (unsigned i = 0; i < 3 && lo < hi; i++) {
-@@ -1000,6 +999,442 @@ static uint32_t a2xx_metal_span(const A2xxCoverageEdge edges[3], int left, int r
+@@ -1000,6 +1003,797 @@ static uint32_t a2xx_metal_span(const A2xxCoverageEdge edges[3], int left, int r
      return (lo - left) | ((uint32_t)(hi - left) << 16);
  }
  
++static const float a2xx_unorm8[256] = {
++    0.0f / 255.0f, 1.0f / 255.0f, 2.0f / 255.0f, 3.0f / 255.0f, 4.0f / 255.0f, 5.0f / 255.0f, 6.0f / 255.0f, 7.0f / 255.0f,
++    8.0f / 255.0f, 9.0f / 255.0f, 10.0f / 255.0f, 11.0f / 255.0f, 12.0f / 255.0f, 13.0f / 255.0f, 14.0f / 255.0f, 15.0f / 255.0f,
++    16.0f / 255.0f, 17.0f / 255.0f, 18.0f / 255.0f, 19.0f / 255.0f, 20.0f / 255.0f, 21.0f / 255.0f, 22.0f / 255.0f, 23.0f / 255.0f,
++    24.0f / 255.0f, 25.0f / 255.0f, 26.0f / 255.0f, 27.0f / 255.0f, 28.0f / 255.0f, 29.0f / 255.0f, 30.0f / 255.0f, 31.0f / 255.0f,
++    32.0f / 255.0f, 33.0f / 255.0f, 34.0f / 255.0f, 35.0f / 255.0f, 36.0f / 255.0f, 37.0f / 255.0f, 38.0f / 255.0f, 39.0f / 255.0f,
++    40.0f / 255.0f, 41.0f / 255.0f, 42.0f / 255.0f, 43.0f / 255.0f, 44.0f / 255.0f, 45.0f / 255.0f, 46.0f / 255.0f, 47.0f / 255.0f,
++    48.0f / 255.0f, 49.0f / 255.0f, 50.0f / 255.0f, 51.0f / 255.0f, 52.0f / 255.0f, 53.0f / 255.0f, 54.0f / 255.0f, 55.0f / 255.0f,
++    56.0f / 255.0f, 57.0f / 255.0f, 58.0f / 255.0f, 59.0f / 255.0f, 60.0f / 255.0f, 61.0f / 255.0f, 62.0f / 255.0f, 63.0f / 255.0f,
++    64.0f / 255.0f, 65.0f / 255.0f, 66.0f / 255.0f, 67.0f / 255.0f, 68.0f / 255.0f, 69.0f / 255.0f, 70.0f / 255.0f, 71.0f / 255.0f,
++    72.0f / 255.0f, 73.0f / 255.0f, 74.0f / 255.0f, 75.0f / 255.0f, 76.0f / 255.0f, 77.0f / 255.0f, 78.0f / 255.0f, 79.0f / 255.0f,
++    80.0f / 255.0f, 81.0f / 255.0f, 82.0f / 255.0f, 83.0f / 255.0f, 84.0f / 255.0f, 85.0f / 255.0f, 86.0f / 255.0f, 87.0f / 255.0f,
++    88.0f / 255.0f, 89.0f / 255.0f, 90.0f / 255.0f, 91.0f / 255.0f, 92.0f / 255.0f, 93.0f / 255.0f, 94.0f / 255.0f, 95.0f / 255.0f,
++    96.0f / 255.0f, 97.0f / 255.0f, 98.0f / 255.0f, 99.0f / 255.0f, 100.0f / 255.0f, 101.0f / 255.0f, 102.0f / 255.0f, 103.0f / 255.0f,
++    104.0f / 255.0f, 105.0f / 255.0f, 106.0f / 255.0f, 107.0f / 255.0f, 108.0f / 255.0f, 109.0f / 255.0f, 110.0f / 255.0f, 111.0f / 255.0f,
++    112.0f / 255.0f, 113.0f / 255.0f, 114.0f / 255.0f, 115.0f / 255.0f, 116.0f / 255.0f, 117.0f / 255.0f, 118.0f / 255.0f, 119.0f / 255.0f,
++    120.0f / 255.0f, 121.0f / 255.0f, 122.0f / 255.0f, 123.0f / 255.0f, 124.0f / 255.0f, 125.0f / 255.0f, 126.0f / 255.0f, 127.0f / 255.0f,
++    128.0f / 255.0f, 129.0f / 255.0f, 130.0f / 255.0f, 131.0f / 255.0f, 132.0f / 255.0f, 133.0f / 255.0f, 134.0f / 255.0f, 135.0f / 255.0f,
++    136.0f / 255.0f, 137.0f / 255.0f, 138.0f / 255.0f, 139.0f / 255.0f, 140.0f / 255.0f, 141.0f / 255.0f, 142.0f / 255.0f, 143.0f / 255.0f,
++    144.0f / 255.0f, 145.0f / 255.0f, 146.0f / 255.0f, 147.0f / 255.0f, 148.0f / 255.0f, 149.0f / 255.0f, 150.0f / 255.0f, 151.0f / 255.0f,
++    152.0f / 255.0f, 153.0f / 255.0f, 154.0f / 255.0f, 155.0f / 255.0f, 156.0f / 255.0f, 157.0f / 255.0f, 158.0f / 255.0f, 159.0f / 255.0f,
++    160.0f / 255.0f, 161.0f / 255.0f, 162.0f / 255.0f, 163.0f / 255.0f, 164.0f / 255.0f, 165.0f / 255.0f, 166.0f / 255.0f, 167.0f / 255.0f,
++    168.0f / 255.0f, 169.0f / 255.0f, 170.0f / 255.0f, 171.0f / 255.0f, 172.0f / 255.0f, 173.0f / 255.0f, 174.0f / 255.0f, 175.0f / 255.0f,
++    176.0f / 255.0f, 177.0f / 255.0f, 178.0f / 255.0f, 179.0f / 255.0f, 180.0f / 255.0f, 181.0f / 255.0f, 182.0f / 255.0f, 183.0f / 255.0f,
++    184.0f / 255.0f, 185.0f / 255.0f, 186.0f / 255.0f, 187.0f / 255.0f, 188.0f / 255.0f, 189.0f / 255.0f, 190.0f / 255.0f, 191.0f / 255.0f,
++    192.0f / 255.0f, 193.0f / 255.0f, 194.0f / 255.0f, 195.0f / 255.0f, 196.0f / 255.0f, 197.0f / 255.0f, 198.0f / 255.0f, 199.0f / 255.0f,
++    200.0f / 255.0f, 201.0f / 255.0f, 202.0f / 255.0f, 203.0f / 255.0f, 204.0f / 255.0f, 205.0f / 255.0f, 206.0f / 255.0f, 207.0f / 255.0f,
++    208.0f / 255.0f, 209.0f / 255.0f, 210.0f / 255.0f, 211.0f / 255.0f, 212.0f / 255.0f, 213.0f / 255.0f, 214.0f / 255.0f, 215.0f / 255.0f,
++    216.0f / 255.0f, 217.0f / 255.0f, 218.0f / 255.0f, 219.0f / 255.0f, 220.0f / 255.0f, 221.0f / 255.0f, 222.0f / 255.0f, 223.0f / 255.0f,
++    224.0f / 255.0f, 225.0f / 255.0f, 226.0f / 255.0f, 227.0f / 255.0f, 228.0f / 255.0f, 229.0f / 255.0f, 230.0f / 255.0f, 231.0f / 255.0f,
++    232.0f / 255.0f, 233.0f / 255.0f, 234.0f / 255.0f, 235.0f / 255.0f, 236.0f / 255.0f, 237.0f / 255.0f, 238.0f / 255.0f, 239.0f / 255.0f,
++    240.0f / 255.0f, 241.0f / 255.0f, 242.0f / 255.0f, 243.0f / 255.0f, 244.0f / 255.0f, 245.0f / 255.0f, 246.0f / 255.0f, 247.0f / 255.0f,
++    248.0f / 255.0f, 249.0f / 255.0f, 250.0f / 255.0f, 251.0f / 255.0f, 252.0f / 255.0f, 253.0f / 255.0f, 254.0f / 255.0f, 255.0f / 255.0f,
++};
++
 +static inline uint32_t a2xx_pack_color(const float c[4], unsigned swap)
 +{
 +    unsigned r = (unsigned)(CLAMP(c[0], 0.0f, 1.0f) * 255.0f + 0.5f);
@@ -63,26 +110,49 @@ index 634ccbd..fdfe918 100644
 +    if (!blending) {
 +        return a2xx_pack_color(src_in, swap);
 +    }
++    if (blend == 0x07010701U) {
++        /* Unsaturated exports can put alpha outside [0, 1]. Only the
++         * exact endpoints eliminate a term of SRC + DST * (1 - alpha). */
++        float sa = src_in[3];
++        if (sa == 1.0f) {
++            return a2xx_pack_color(src_in, swap);
++        }
++        if (sa == 0.0f && src_in[0] == 0.0f && src_in[1] == 0.0f &&
++            src_in[2] == 0.0f) {
++            return dst_packed;
++        }
++        float inv_a = 1.0f - sa;
++        float d0, d1, d2, d3;
++        if (swap == 1) {
++            d0 = a2xx_unorm8[(dst_packed >> 16) & 255];
++            d1 = a2xx_unorm8[(dst_packed >> 8) & 255];
++            d2 = a2xx_unorm8[dst_packed & 255];
++            d3 = a2xx_unorm8[dst_packed >> 24];
++        } else {
++            d0 = a2xx_unorm8[dst_packed & 255];
++            d1 = a2xx_unorm8[(dst_packed >> 8) & 255];
++            d2 = a2xx_unorm8[(dst_packed >> 16) & 255];
++            d3 = a2xx_unorm8[dst_packed >> 24];
++        }
++        out[0] = src_in[0] + d0 * inv_a;
++        out[1] = src_in[1] + d1 * inv_a;
++        out[2] = src_in[2] + d2 * inv_a;
++        out[3] = sa + d3 * inv_a;
++        return a2xx_pack_color(out, swap);
++    }
 +    float dst[4];
 +    if (swap == 1) {
-+        dst[0] = ((dst_packed >> 16) & 255) / 255.0f;
-+        dst[1] = ((dst_packed >> 8) & 255) / 255.0f;
-+        dst[2] = (dst_packed & 255) / 255.0f;
-+        dst[3] = ((dst_packed >> 24) & 255) / 255.0f;
++        dst[0] = a2xx_unorm8[(dst_packed >> 16) & 255];
++        dst[1] = a2xx_unorm8[(dst_packed >> 8) & 255];
++        dst[2] = a2xx_unorm8[dst_packed & 255];
++        dst[3] = a2xx_unorm8[dst_packed >> 24];
 +    } else {
-+        dst[0] = (dst_packed & 255) / 255.0f;
-+        dst[1] = ((dst_packed >> 8) & 255) / 255.0f;
-+        dst[2] = ((dst_packed >> 16) & 255) / 255.0f;
-+        dst[3] = ((dst_packed >> 24) & 255) / 255.0f;
++        dst[0] = a2xx_unorm8[dst_packed & 255];
++        dst[1] = a2xx_unorm8[(dst_packed >> 8) & 255];
++        dst[2] = a2xx_unorm8[(dst_packed >> 16) & 255];
++        dst[3] = a2xx_unorm8[dst_packed >> 24];
 +    }
-+    if (blend == 0x07010701U) {
-+        /* Premultiplied alpha: SRC=ONE, DST=INV_SRC_ALPHA. */
-+        float inv_a = 1.0f - src_in[3];
-+        out[0] = src_in[0] + dst[0] * inv_a;
-+        out[1] = src_in[1] + dst[1] * inv_a;
-+        out[2] = src_in[2] + dst[2] * inv_a;
-+        out[3] = src_in[3] + dst[3] * inv_a;
-+    } else if (blend == 0x07010706U) {
++    if (blend == 0x07010706U) {
 +        /* Standard alpha RGB + premultiplied alpha A. */
 +        float sa = src_in[3];
 +        float inv_a = 1.0f - sa;
@@ -107,64 +177,44 @@ index 634ccbd..fdfe918 100644
 +    return a2xx_pack_color(out, swap);
 +}
 +
-+static inline bool a2xx_fast_read_texel(QcomA2xxDrawContext *c,
-+                                        uint32_t tex_base, unsigned pitch,
-+                                        bool tiled, unsigned format,
-+                                        unsigned endian, unsigned swizzle,
-+                                        int px, int py,
-+                                        unsigned tw, unsigned th,
-+                                        unsigned clamp_x, unsigned clamp_y,
-+                                        uint32_t *cached_page,
-+                                        const uint8_t **cached_ptr,
-+                                        float out[4])
++static inline void a2xx_decode_texel_word(uint32_t word, unsigned byte_off,
++                                          unsigned format, unsigned endian,
++                                          unsigned swz_mode,
++                                          const uint8_t swz[4], float out[4])
 +{
-+    unsigned x = a2xx_texture_axis(px, tw, clamp_x);
-+    unsigned y = a2xx_texture_axis(py, th, clamp_y);
-+    unsigned bpp = (format == 2) ? 1 : 4;
-+    uint64_t addr = (uint64_t)tex_base + (tiled ?
-+        a2xx_tiled_offset(x, y, pitch, bpp) :
-+        (uint64_t)(y * pitch + x) * bpp);
-+    uint32_t aligned, page, word;
-+    float comp[4];
-+
-+    if (unlikely(addr > UINT32_MAX)) {
-+        return a2xx_fail(c, "texture RAM translation", addr);
++    if (swz_mode == 1) {
++        out[0] = a2xx_unorm8[word & 255];
++        out[1] = a2xx_unorm8[(word >> 8) & 255];
++        out[2] = a2xx_unorm8[(word >> 16) & 255];
++        out[3] = a2xx_unorm8[word >> 24];
++        return;
 +    }
-+    aligned = (uint32_t)addr & ~3U;
-+    page = aligned & ~4095U;
-+    if (unlikely(page != *cached_page)) {
-+        const uint8_t *ptr = c->read_page(c->opaque, page);
-+        if (unlikely(!ptr)) {
-+            if (!c->read_word(c->opaque, aligned, &word)) {
-+                return a2xx_fail(c, "texture RAM translation", addr);
-+            }
-+            goto decode;
-+        }
-+        *cached_page = page;
-+        *cached_ptr = ptr;
++    if (swz_mode == 2) {
++        out[0] = a2xx_unorm8[(word >> 16) & 255];
++        out[1] = a2xx_unorm8[(word >> 8) & 255];
++        out[2] = a2xx_unorm8[word & 255];
++        out[3] = a2xx_unorm8[word >> 24];
++        return;
 +    }
-+    word = ldl_le_p(*cached_ptr + (aligned & 4095U));
-+
-+decode:
 +    if (endian) {
 +        word = a2xx_endian(word, endian);
 +    }
++    float comp[4];
 +    if (format == 2) {
-+        comp[0] = ((word >> ((addr & 3) * 8)) & 255) / 255.0f;
++        comp[0] = a2xx_unorm8[(word >> (byte_off * 8)) & 255];
 +        comp[1] = 0.0f;
 +        comp[2] = 0.0f;
 +        comp[3] = 1.0f;
 +    } else {
-+        comp[0] = (word & 255) / 255.0f;
-+        comp[1] = ((word >> 8) & 255) / 255.0f;
-+        comp[2] = ((word >> 16) & 255) / 255.0f;
-+        comp[3] = ((word >> 24) & 255) / 255.0f;
++        comp[0] = a2xx_unorm8[word & 255];
++        comp[1] = a2xx_unorm8[(word >> 8) & 255];
++        comp[2] = a2xx_unorm8[(word >> 16) & 255];
++        comp[3] = a2xx_unorm8[word >> 24];
 +    }
 +    for (unsigned i = 0; i < 4; i++) {
-+        unsigned sel = (swizzle >> (i * 3)) & 7;
++        unsigned sel = swz[i];
 +        out[i] = sel < 4 ? comp[sel] : (float)(sel == 5);
 +    }
-+    return true;
 +}
 +
 +/*
@@ -232,8 +282,9 @@ index 634ccbd..fdfe918 100644
 +        return 0;
 +    }
 +    uint32_t *gmem_base = c->gmem + base / 4 + top * pitch + left;
-+    if (!blending) {
-+        uint32_t packed = a2xx_pack_color(pixel.exported[0], swap);
++    const float *sc = pixel.exported[0];
++    if (!blending || (blend == 0x07010701U && sc[3] == 1.0f)) {
++        uint32_t packed = a2xx_pack_color(sc, swap);
 +        for (unsigned y = 0; y < height; y++) {
 +            unsigned lo = row_spans[y] & 0xffff;
 +            unsigned hi = row_spans[y] >> 16;
@@ -242,24 +293,317 @@ index 634ccbd..fdfe918 100644
 +                dst[x] = packed;
 +            }
 +        }
++    } else if (blend == 0x07010701U && sc[3] == 0.0f &&
++               sc[0] == 0.0f && sc[1] == 0.0f && sc[2] == 0.0f) {
++        return 1;
++    } else if (blend == 0x07010701U || blend == 0x07010706U ||
++               blend == 0x07060706U) {
++        /* Solid source color: precompute exact per-channel 256-entry LUT. */
++        uint8_t lut0[256], lut1[256], lut2[256], lut3[256];
++        float sa = sc[3];
++        float inv_a = 1.0f - sa;
++        float s0 = (blend == 0x07010701U) ? sc[0] : sc[0] * sa;
++        float s1 = (blend == 0x07010701U) ? sc[1] : sc[1] * sa;
++        float s2 = (blend == 0x07010701U) ? sc[2] : sc[2] * sa;
++        float s3 = (blend == 0x07060706U) ? sa * sa : sa;
++
++        for (unsigned i = 0; i < 256; i++) {
++            float df = a2xx_unorm8[i] * inv_a;
++            uint8_t r = (uint8_t)(CLAMP(s0 + df, 0.0f, 1.0f) * 255.0f + 0.5f);
++            uint8_t g = (uint8_t)(CLAMP(s1 + df, 0.0f, 1.0f) * 255.0f + 0.5f);
++            uint8_t b = (uint8_t)(CLAMP(s2 + df, 0.0f, 1.0f) * 255.0f + 0.5f);
++            uint8_t a = (uint8_t)(CLAMP(s3 + df, 0.0f, 1.0f) * 255.0f + 0.5f);
++            if (swap == 1) {
++                lut0[i] = b;
++                lut1[i] = g;
++                lut2[i] = r;
++                lut3[i] = a;
++            } else {
++                lut0[i] = r;
++                lut1[i] = g;
++                lut2[i] = b;
++                lut3[i] = a;
++            }
++        }
++        for (unsigned y = 0; y < height; y++) {
++            unsigned lo = row_spans[y] & 0xffff;
++            unsigned hi = row_spans[y] >> 16;
++            uint32_t *dst = gmem_base + y * pitch;
++            for (unsigned x = lo; x < hi; x++) {
++                uint32_t p = dst[x];
++                dst[x] = (uint32_t)lut0[p & 255] |
++                         ((uint32_t)lut1[(p >> 8) & 255] << 8) |
++                         ((uint32_t)lut2[(p >> 16) & 255] << 16) |
++                         ((uint32_t)lut3[p >> 24] << 24);
++            }
++        }
 +    } else {
 +        for (unsigned y = 0; y < height; y++) {
 +            unsigned lo = row_spans[y] & 0xffff;
 +            unsigned hi = row_spans[y] >> 16;
 +            uint32_t *dst = gmem_base + y * pitch;
 +            for (unsigned x = lo; x < hi; x++) {
-+                dst[x] = a2xx_blend_and_pack(pixel.exported[0], dst[x],
-+                                             true, blend, swap);
++                dst[x] = a2xx_blend_and_pack(sc, dst[x], true, blend, swap);
 +            }
 +        }
 +    }
 +    return 1;
 +}
 +
++typedef struct A2xxFastTexJob {
++    const uint8_t *const *tex_pages;
++    size_t page_lo;
++    size_t page_count;
++    const uint32_t *row_spans;
++    const uint32_t *gmem_base;
++    uint32_t *out_buf;
++    unsigned width;
++    unsigned height;
++    unsigned pitch;
++    int left;
++    int top;
++    float sample_offset;
++    float x0;
++    float y0;
++    float v0[4];
++    float dv1[4];
++    float dv2[4];
++    float basis[2][2];
++    float determinant;
++    float reciprocal_w[3];
++    float tw_f;
++    float th_f;
++    unsigned tw;
++    unsigned th;
++    unsigned tpitch;
++    unsigned format;
++    unsigned endian;
++    unsigned swz_mode;
++    uint8_t swz[4];
++    unsigned clamp_x;
++    unsigned clamp_y;
++    unsigned swap;
++    uint32_t blend;
++    bool tiled;
++    bool bilinear;
++    bool perspective;
++    bool tint;
++    bool blending;
++    unsigned rows_per_chunk;
++    bool retry;
++} A2xxFastTexJob;
++
++/* Only the serial path may walk guest page tables. Parallel workers get
++ * a read-only window of pinned pages and write exclusively to staging. */
++typedef struct A2xxTexPageCache {
++    QcomA2xxDrawContext *context;
++    uint32_t base;
++    uint32_t page;
++    const uint8_t *ptr;
++} A2xxTexPageCache;
++
++static inline bool a2xx_fast_read_texel(const A2xxFastTexJob *job,
++                                        A2xxTexPageCache *cache,
++                                        int px, int py, float out[4])
++{
++    unsigned x = a2xx_texture_axis(px, job->tw, job->clamp_x);
++    unsigned y = a2xx_texture_axis(py, job->th, job->clamp_y);
++    unsigned bpp = job->format == 2 ? 1 : 4;
++    uint32_t rel = job->tiled ?
++        a2xx_tiled_offset(x, y, job->tpitch, bpp) :
++        (y * job->tpitch + x) * bpp;
++    unsigned offset = rel & 4092U;
++    uint32_t word;
++
++    if (!cache) {
++        size_t page = rel >> 12;
++
++        /* The estimated window is only a hint, including for each tap
++         * of a bilinear sample. Never index beyond initialized entries. */
++        if (unlikely(page < job->page_lo ||
++                     page - job->page_lo >= job->page_count)) {
++            return false;
++        }
++        word = ldl_le_p(job->tex_pages[page - job->page_lo] + offset);
++    } else {
++        QcomA2xxDrawContext *c = cache->context;
++        uint64_t addr = (uint64_t)cache->base + rel;
++        uint32_t page;
++
++        if (unlikely(addr > UINT32_MAX)) {
++            return false;
++        }
++        page = (uint32_t)addr & ~4095U;
++        if (unlikely(page != cache->page)) {
++            cache->ptr = c->read_page(c->opaque, page);
++            cache->page = page;
++        }
++        if (cache->ptr) {
++            word = ldl_le_p(cache->ptr + offset);
++        } else if (!c->read_word(c->opaque, page + offset, &word)) {
++            return false;
++        }
++    }
++    a2xx_decode_texel_word(word, rel & 3U, job->format, job->endian,
++                           job->swz_mode, job->swz, out);
++    return true;
++}
++
++static inline void a2xx_lerp4_bilinear(const float t00[4], const float t10[4],
++                                       const float t01[4], const float t11[4],
++                                       float fx, float fy, float out[4])
++{
++    float w00 = (1.0f - fx) * (1.0f - fy);
++    float w10 = fx * (1.0f - fy);
++    float w01 = (1.0f - fx) * fy;
++    float w11 = fx * fy;
++#ifdef __aarch64__
++    float32x4_t acc = vmulq_n_f32(vld1q_f32(t00), w00);
++    acc = vmlaq_n_f32(acc, vld1q_f32(t10), w10);
++    acc = vmlaq_n_f32(acc, vld1q_f32(t01), w01);
++    acc = vmlaq_n_f32(acc, vld1q_f32(t11), w11);
++    vst1q_f32(out, acc);
++#else
++    out[0] = t00[0] * w00 + t10[0] * w10 + t01[0] * w01 + t11[0] * w11;
++    out[1] = t00[1] * w00 + t10[1] * w10 + t01[1] * w01 + t11[1] * w11;
++    out[2] = t00[2] * w00 + t10[2] * w10 + t01[2] * w01 + t11[2] * w11;
++    out[3] = t00[3] * w00 + t10[3] * w10 + t01[3] * w01 + t11[3] * w11;
++#endif
++}
++
++static bool a2xx_fast_raster_rows(const A2xxFastTexJob *job,
++                                   unsigned y_start, unsigned y_end,
++                                   A2xxTexPageCache *cache)
++{
++    const uint32_t *row_spans = job->row_spans;
++    const uint32_t *gmem_base = job->gmem_base;
++    uint32_t *out_buf = job->out_buf;
++    const unsigned width = job->width;
++    const unsigned pitch = job->pitch;
++    const int left = job->left;
++    const int top = job->top;
++    const float sample_offset = job->sample_offset;
++    const float x0 = job->x0;
++    const float y0 = job->y0;
++    const float *v0 = job->v0;
++    const float *dv1 = job->dv1;
++    const float *dv2 = job->dv2;
++    const float *reciprocal_w = job->reciprocal_w;
++    const float tw_f = job->tw_f;
++    const float th_f = job->th_f;
++    const unsigned clamp_x = job->clamp_x;
++    const unsigned clamp_y = job->clamp_y;
++    const unsigned swap = job->swap;
++    const uint32_t blend = job->blend;
++    const bool bilinear = job->bilinear;
++    const bool perspective = job->perspective;
++    const bool tint = job->tint;
++    const bool blending = job->blending;
++
++    for (unsigned y = y_start; y < y_end; y++) {
++        unsigned lo = row_spans[y] & 0xffff;
++        unsigned hi = row_spans[y] >> 16;
++        if (lo >= hi) {
++            continue;
++        }
++        float dy = (float)(top + (int)y) + sample_offset - y0;
++        float u_row = job->basis[1][0] * dy;
++        float v_row = job->basis[0][0] * dy;
++        const uint32_t *dst_gmem = gmem_base + y * pitch;
++        uint32_t *dst_out = out_buf + y * width;
++
++        for (unsigned x = lo; x < hi; x++) {
++            float dx = (float)(left + (int)x) + sample_offset - x0;
++            float u = (dx * job->basis[1][1] - u_row) / job->determinant;
++            float v = (v_row - dx * job->basis[0][1]) / job->determinant;
++            if (perspective) {
++                float den = (1.0f - u - v) * reciprocal_w[0] +
++                            u * reciprocal_w[1] + v * reciprocal_w[2];
++                u = u * reciprocal_w[1] / den;
++                v = v * reciprocal_w[2] / den;
++            }
++            float coord_x = (v0[0] + u * dv1[0] + v * dv2[0]) * tw_f;
++            float coord_y = (v0[1] + u * dv1[1] + v * dv2[1]) * th_f;
++            if (unlikely(!isfinite(coord_x) || !isfinite(coord_y))) {
++                return false;
++            }
++            if (clamp_x == 0) {
++                coord_x = fmodf(coord_x, tw_f);
++                if (coord_x < 0.0f) {
++                    coord_x += tw_f;
++                }
++            } else {
++                coord_x = CLAMP(coord_x, 0.0f, tw_f);
++            }
++            if (clamp_y == 0) {
++                coord_y = fmodf(coord_y, th_f);
++                if (coord_y < 0.0f) {
++                    coord_y += th_f;
++                }
++            } else {
++                coord_y = CLAMP(coord_y, 0.0f, th_f);
++            }
++
++            float src[4];
++            if (bilinear) {
++                float cx = coord_x - 0.5f;
++                float cy = coord_y - 0.5f;
++                int ox = a2xx_texture_floor(cx);
++                int oy = a2xx_texture_floor(cy);
++                float fx = cx - ox;
++                float fy = cy - oy;
++
++                float t00[4], t10[4], t01[4], t11[4];
++
++                /* The interpreter also checks zero-weight neighbors. */
++                if (!a2xx_fast_read_texel(job, cache, ox, oy, t00) ||
++                    !a2xx_fast_read_texel(job, cache, ox + 1, oy, t10) ||
++                    !a2xx_fast_read_texel(job, cache, ox, oy + 1, t01) ||
++                    !a2xx_fast_read_texel(job, cache, ox + 1, oy + 1, t11)) {
++                    return false;
++                }
++                a2xx_lerp4_bilinear(t00, t10, t01, t11, fx, fy, src);
++            } else if (!a2xx_fast_read_texel(job, cache,
++                                             a2xx_texture_floor(coord_x),
++                                             a2xx_texture_floor(coord_y), src)) {
++                return false;
++            }
++            if (tint) {
++                float tz = v0[2] + u * dv1[2] + v * dv2[2];
++                float tw_attr = v0[3] + u * dv1[3] + v * dv2[3];
++                if (unlikely(!isfinite(tz) || !isfinite(tw_attr))) {
++                    return false;
++                }
++                src[0] *= tz;
++                src[1] *= tz;
++                src[2] *= tz;
++                src[3] *= tw_attr;
++            }
++            dst_out[x] = a2xx_blend_and_pack(src, blending ? dst_gmem[x] : 0,
++                                             blending, blend, swap);
++        }
++    }
++    return true;
++}
++
++#ifdef CONFIG_DARWIN
++static void a2xx_mapped_raster_chunk(void *opaque, size_t chunk)
++{
++    A2xxFastTexJob *job = opaque;
++    unsigned y_start = (unsigned)(chunk * job->rows_per_chunk);
++    unsigned y_end = MIN(y_start + job->rows_per_chunk, job->height);
++
++    if (y_start < y_end && !qatomic_read(&job->retry) &&
++        !a2xx_fast_raster_rows(job, y_start, y_end, NULL)) {
++        qatomic_set(&job->retry, true);
++    }
++}
++#endif
++
 +/*
 + * Fast CPU path for GMEM textured / tinted-textured quads and triangles.
 + * Preserves atomic fault semantics by staging pixels before committing to GMEM.
-+ * Returns: 1 = rendered, 0 = faulted, -1 = fall back to interpreter.
++ * Returns: 1 = rendered, -1 = fall back to interpreter.
 + */
 +static int a2xx_try_fast_textured_cpu(QcomA2xxDrawContext *c,
 +                                      A2xxInvocation vertex[3],
@@ -299,6 +643,8 @@ index 634ccbd..fdfe918 100644
 +    unsigned bilinear = (tex[3] >> 21) & 3;
 +    bool perspective = regs[A2XX_VIEWPORT_CONTROL] == 0x43f;
 +    uint32_t tex_base = tex[1] & 0xfffff000U;
++    uint8_t swz[4];
++    unsigned swz_mode = 0;
 +
 +    if ((tex[0] & 0x3ff) != 2 || (format != 6 && format != 2) ||
 +        (tex[3] & 0x7e000) || (tex[5] & 0x600) != 0x200 ||
@@ -309,12 +655,20 @@ index 634ccbd..fdfe918 100644
 +        return -1;
 +    }
 +    for (unsigned i = 0; i < 4; i++) {
-+        if (((swizzle >> (3 * i)) & 7) == 6) {
++        swz[i] = (swizzle >> (3 * i)) & 7;
++        if (swz[i] == 6) {
 +            return -1;
 +        }
 +    }
 +    if (c->upload_endian_workaround && format == 6 && endian == 1) {
 +        endian = 0;
++    }
++    if (format == 6 && endian == 0) {
++        if (swz[0] == 0 && swz[1] == 1 && swz[2] == 2 && swz[3] == 3) {
++            swz_mode = 1;
++        } else if (swz[0] == 2 && swz[1] == 1 && swz[2] == 0 && swz[3] == 3) {
++            swz_mode = 2;
++        }
 +    }
 +
 +    uint32_t stack_spans[800];
@@ -349,119 +703,132 @@ index 634ccbd..fdfe918 100644
 +        vertex[2].exported[0][0] - v0[0], vertex[2].exported[0][1] - v0[1],
 +        vertex[2].exported[0][2] - v0[2], vertex[2].exported[0][3] - v0[3],
 +    };
-+    const float inv_det = 1.0f / determinant;
-+    const float du_dx = basis[1][1] * inv_det;
-+    const float du_dy = -basis[1][0] * inv_det;
-+    const float dv_dx = -basis[0][1] * inv_det;
-+    const float dv_dy = basis[0][0] * inv_det;
 +    const float tw_f = (float)tw;
 +    const float th_f = (float)th;
-+    uint32_t cached_page = UINT32_MAX;
-+    const uint8_t *cached_ptr = NULL;
 +    uint32_t *gmem_base = c->gmem + base / 4 + top * pitch + left;
 +
-+    for (unsigned y = 0; y < height; y++) {
-+        unsigned lo = row_spans[y] & 0xffff;
-+        unsigned hi = row_spans[y] >> 16;
-+        if (lo >= hi) {
-+            continue;
++    /* Pre-map the texture's accessed page window upfront, enabling lock-free
++     * direct reads and parallel row rasterization even for large UI atlases. */
++    unsigned bpp = (format == 2) ? 1 : 4;
++    bool can_window = !(tiled && bpp == 1);
++    size_t texels = tiled ? (size_t)ROUND_UP(th, 32) * tpitch
++                          : (size_t)(th - 1) * tpitch + tw;
++    uint64_t tex_bytes = (uint64_t)texels * bpp;
++    size_t n_pages = (size_t)((tex_bytes + 4095) / 4096);
++    size_t page_lo = 0, page_hi = n_pages;
++    const uint8_t *tex_pages[2048];
++    bool mapped_all = false;
++
++    /* RECTLIST extrapolates the fourth corner, and its perspective
++     * denominator may even change sign. Only narrow a triangle's window.
++     * Bound normalized coordinates before scaling or converting to int. */
++    if (!rectangle && can_window && clamp_x == 2 && clamp_y == 2) {
++        float u0 = v0[0], u1 = vertex[1].exported[0][0], u2 = vertex[2].exported[0][0];
++        float yv0 = v0[1], yv1 = vertex[1].exported[0][1], yv2 = vertex[2].exported[0][1];
++        if (isfinite(u0) && isfinite(u1) && isfinite(u2) &&
++            isfinite(yv0) && isfinite(yv1) && isfinite(yv2)) {
++            float umin = CLAMP(MIN(u0, MIN(u1, u2)), 0.0f, 1.0f) * tw_f;
++            float umax = CLAMP(MAX(u0, MAX(u1, u2)), 0.0f, 1.0f) * tw_f;
++            float vmin = CLAMP(MIN(yv0, MIN(yv1, yv2)), 0.0f, 1.0f) * th_f;
++            float vmax = CLAMP(MAX(yv0, MAX(yv1, yv2)), 0.0f, 1.0f) * th_f;
++            int xlo = CLAMP((int)floorf(umin) - 2, 0, (int)tw - 1);
++            int xhi = CLAMP((int)ceilf(umax) + 2, 0, (int)tw - 1);
++            int ylo = CLAMP((int)floorf(vmin) - 2, 0, (int)th - 1);
++            int yhi = CLAMP((int)ceilf(vmax) + 2, 0, (int)th - 1);
++            uint64_t byte_lo, byte_hi;
++            if (tiled) {
++                byte_lo = (uint64_t)(ylo >> 5) * 32U * tpitch * bpp;
++                byte_hi = (uint64_t)((yhi >> 5) + 1) * 32U * tpitch * bpp;
++            } else {
++                byte_lo = ((uint64_t)ylo * tpitch + xlo) * bpp;
++                byte_hi = ((uint64_t)yhi * tpitch + xhi) * bpp + bpp;
++            }
++            page_lo = (size_t)(byte_lo >> 12);
++            page_hi = MIN(n_pages, (size_t)((byte_hi + 4095) >> 12));
 +        }
-+        float dy = (float)(top + (int)y) + sample_offset - y0;
-+        float u_row = dy * du_dy;
-+        float v_row = dy * dv_dy;
-+        uint32_t *dst_gmem = gmem_base + y * pitch;
-+        uint32_t *dst_out = out_buf + y * width;
++    }
 +
-+        for (unsigned x = lo; x < hi; x++) {
-+            float dx = (float)(left + (int)x) + sample_offset - x0;
-+            float u = dx * du_dx + u_row;
-+            float v = dx * dv_dx + v_row;
-+            if (perspective) {
-+                float den = (1.0f - u - v) * reciprocal_w[0] +
-+                            u * reciprocal_w[1] + v * reciprocal_w[2];
-+                u = u * reciprocal_w[1] / den;
-+                v = v * reciprocal_w[2] / den;
++    size_t win_pages = page_hi > page_lo ? page_hi - page_lo : 0;
++    if (can_window && win_pages > 0 && win_pages <= ARRAY_SIZE(tex_pages) &&
++        n_pixels >= win_pages * 4 &&
++        (uint64_t)tex_base + ((uint64_t)page_hi << 12) <= (uint64_t)UINT32_MAX + 1) {
++        mapped_all = true;
++        for (size_t i = 0; i < win_pages; i++) {
++            const uint8_t *ptr = c->read_page(c->opaque,
++                                              tex_base + (uint32_t)((page_lo + i) << 12));
++            if (unlikely(!ptr)) {
++                mapped_all = false;
++                break;
 +            }
-+            float coord_x = (v0[0] + u * dv1[0] + v * dv2[0]) * tw_f;
-+            float coord_y = (v0[1] + u * dv1[1] + v * dv2[1]) * th_f;
-+            if (unlikely(!isfinite(coord_x) || !isfinite(coord_y))) {
-+                a2xx_fail(c, "texture coordinate", 0);
-+                return 0;
-+            }
-+            if (clamp_x == 0) {
-+                coord_x = fmodf(coord_x, tw_f);
-+                if (coord_x < 0.0f) {
-+                    coord_x += tw_f;
-+                }
-+            } else {
-+                coord_x = CLAMP(coord_x, 0.0f, tw_f);
-+            }
-+            if (clamp_y == 0) {
-+                coord_y = fmodf(coord_y, th_f);
-+                if (coord_y < 0.0f) {
-+                    coord_y += th_f;
-+                }
-+            } else {
-+                coord_y = CLAMP(coord_y, 0.0f, th_f);
-+            }
++            tex_pages[i] = ptr;
++        }
++    }
 +
-+            float src[4];
-+            if (bilinear) {
-+                float cx = coord_x - 0.5f;
-+                float cy = coord_y - 0.5f;
-+                int ox = a2xx_texture_floor(cx);
-+                int oy = a2xx_texture_floor(cy);
-+                float fx = cx - ox;
-+                float fy = cy - oy;
-+                float t00[4], t10[4], t01[4], t11[4];
++    A2xxFastTexJob job = {
++        .tex_pages = tex_pages,
++        .page_lo = page_lo,
++        .page_count = win_pages,
++        .row_spans = row_spans,
++        .gmem_base = gmem_base,
++        .out_buf = out_buf,
++        .width = width,
++        .height = height,
++        .pitch = pitch,
++        .left = left,
++        .top = top,
++        .sample_offset = sample_offset,
++        .x0 = x0,
++        .y0 = y0,
++        .v0 = { v0[0], v0[1], v0[2], v0[3] },
++        .dv1 = { dv1[0], dv1[1], dv1[2], dv1[3] },
++        .dv2 = { dv2[0], dv2[1], dv2[2], dv2[3] },
++        .basis = { {basis[0][0], basis[0][1]}, {basis[1][0], basis[1][1]} },
++        .determinant = determinant,
++        .reciprocal_w = { reciprocal_w[0], reciprocal_w[1], reciprocal_w[2] },
++        .tw_f = tw_f,
++        .th_f = th_f,
++        .tw = tw,
++        .th = th,
++        .tpitch = tpitch,
++        .format = format,
++        .endian = endian,
++        .swz_mode = swz_mode,
++        .swz = { swz[0], swz[1], swz[2], swz[3] },
++        .clamp_x = clamp_x,
++        .clamp_y = clamp_y,
++        .swap = swap,
++        .blend = blend,
++        .tiled = tiled,
++        .bilinear = bilinear != 0,
++        .perspective = perspective,
++        .tint = tint,
++        .blending = blending,
++    };
++    if (mapped_all) {
++#ifdef CONFIG_DARWIN
++        if (n_pixels >= 8192 && height >= 16) {
++            unsigned chunks = MIN(8U, height / 8U);
++            job.rows_per_chunk = (height + chunks - 1) / chunks;
++            dispatch_apply_f(chunks,
++                             dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
++                             &job, a2xx_mapped_raster_chunk);
++        } else
++#endif
++        {
++            job.retry = !a2xx_fast_raster_rows(&job, 0, height, NULL);
++        }
++    }
++    if (!mapped_all || job.retry) {
++        A2xxTexPageCache cache = {
++            .context = c,
++            .base = tex_base,
++            .page = UINT32_MAX,
++        };
 +
-+                if (unlikely(
-+                    !a2xx_fast_read_texel(c, tex_base, tpitch, tiled, format, endian,
-+                                          swizzle, ox, oy, tw, th, clamp_x, clamp_y,
-+                                          &cached_page, &cached_ptr, t00) ||
-+                    !a2xx_fast_read_texel(c, tex_base, tpitch, tiled, format, endian,
-+                                          swizzle, ox + 1, oy, tw, th, clamp_x, clamp_y,
-+                                          &cached_page, &cached_ptr, t10) ||
-+                    !a2xx_fast_read_texel(c, tex_base, tpitch, tiled, format, endian,
-+                                          swizzle, ox, oy + 1, tw, th, clamp_x, clamp_y,
-+                                          &cached_page, &cached_ptr, t01) ||
-+                    !a2xx_fast_read_texel(c, tex_base, tpitch, tiled, format, endian,
-+                                          swizzle, ox + 1, oy + 1, tw, th, clamp_x, clamp_y,
-+                                          &cached_page, &cached_ptr, t11))) {
-+                    return 0;
-+                }
-+                float w00 = (1.0f - fx) * (1.0f - fy);
-+                float w10 = fx * (1.0f - fy);
-+                float w01 = (1.0f - fx) * fy;
-+                float w11 = fx * fy;
-+                for (unsigned i = 0; i < 4; i++) {
-+                    src[i] = t00[i] * w00 + t10[i] * w10 +
-+                             t01[i] * w01 + t11[i] * w11;
-+                }
-+            } else {
-+                int ox = a2xx_texture_floor(coord_x);
-+                int oy = a2xx_texture_floor(coord_y);
-+                if (unlikely(!a2xx_fast_read_texel(c, tex_base, tpitch, tiled, format,
-+                                                   endian, swizzle, ox, oy, tw, th,
-+                                                   clamp_x, clamp_y,
-+                                                   &cached_page, &cached_ptr, src))) {
-+                    return 0;
-+                }
-+            }
-+            if (tint) {
-+                float tz = v0[2] + u * dv1[2] + v * dv2[2];
-+                float tw_attr = v0[3] + u * dv1[3] + v * dv2[3];
-+                if (unlikely(!isfinite(tz) || !isfinite(tw_attr))) {
-+                    a2xx_fail(c, "nonfinite ALU result", 1);
-+                    return 0;
-+                }
-+                src[0] *= tz;
-+                src[1] *= tz;
-+                src[2] *= tz;
-+                src[3] *= tw_attr;
-+            }
-+            dst_out[x] = a2xx_blend_and_pack(src, blending ? dst_gmem[x] : 0,
-+                                             blending, blend, swap);
++        /* Recompute every covered pixel before committing anything. If
++         * checked sampling fails, let the interpreter report the fault. */
++        if (!a2xx_fast_raster_rows(&job, 0, height, &cache)) {
++            return -1;
 +        }
 +    }
 +    for (unsigned y = 0; y < height; y++) {
@@ -479,7 +846,7 @@ index 634ccbd..fdfe918 100644
  static const uint32_t *a2xx_try_metal(QcomA2xxDrawContext *c, A2xxInvocation vertex[3],
                                        const float reciprocal_w[3], const float basis[2][2],
                                        float determinant, const A2xxCoverageEdge edges[3],
-@@ -1012,8 +1447,10 @@ static const uint32_t *a2xx_try_metal(QcomA2xxDrawContext *c, A2xxInvocation ver
+@@ -1012,8 +1806,10 @@ static const uint32_t *a2xx_try_metal(QcomA2xxDrawContext *c, A2xxInvocation ver
      const uint32_t *regs = c->registers;
      uint32_t color = regs[A2XX_COLOR_INFO], base = color & 0xfffff000u;
      uint64_t limit = base + ((uint64_t)(bottom - 1) * pitch + right) * 4;
@@ -492,7 +859,7 @@ index 634ccbd..fdfe918 100644
          return NULL;
      }
      const uint32_t *tex = regs + A2XX_FETCH_CONSTANTS + slot * 6;
-@@ -1060,6 +1497,9 @@ static const uint32_t *a2xx_try_metal(QcomA2xxDrawContext *c, A2xxInvocation ver
+@@ -1060,6 +1856,9 @@ static const uint32_t *a2xx_try_metal(QcomA2xxDrawContext *c, A2xxInvocation ver
      size_t texels = p.tiled ? ROUND_UP(p.texture_height, 32) * p.texture_pitch
                              : (p.texture_height - 1) * p.texture_pitch + p.texture_width;
      p.texture_bytes = ROUND_UP(texels * (p.format == 2 ? 1 : 4), 4);
@@ -502,7 +869,7 @@ index 634ccbd..fdfe918 100644
      memcpy(p.basis, basis, sizeof(p.basis));
      memcpy(p.reciprocal_w, reciprocal_w, sizeof(p.reciprocal_w));
      for (unsigned i = 0; i < 3; i++) {
-@@ -1068,7 +1508,7 @@ static const uint32_t *a2xx_try_metal(QcomA2xxDrawContext *c, A2xxInvocation ver
+@@ -1068,7 +1867,7 @@ static const uint32_t *a2xx_try_metal(QcomA2xxDrawContext *c, A2xxInvocation ver
      g_autofree uint32_t *spans = g_new(uint32_t, p.height);
      for (unsigned y = 0; y < p.height; y++) {
          spans[y] = rectangle ? p.width << 16
@@ -511,7 +878,7 @@ index 634ccbd..fdfe918 100644
      }
      uint32_t *target = c->gmem + base / 4 + top * pitch + left;
      return qcom_a2xx_metal_render(c, &p, tex[1] & 0xfffff000u, spans, target, pitch,
-@@ -1291,6 +1731,26 @@ static bool a2xx_primitive(QcomA2xxDrawContext *context,
+@@ -1291,6 +2090,26 @@ static bool a2xx_primitive(QcomA2xxDrawContext *context,
              parameters |= 1U << parameter;
          }
      }
@@ -539,12 +906,19 @@ index 634ccbd..fdfe918 100644
      pending = g_new(A2xxPendingPixel, (right - left) * (bottom - top));
      for (int y = top; y < bottom; y++) {
 diff --git a/hw/display/qcom-mdp4-probe.c b/hw/display/qcom-mdp4-probe.c
-index bb526f9..75f1fe3 100644
+index bb526f95..5473cb23 100644
 --- a/hw/display/qcom-mdp4-probe.c
 +++ b/hw/display/qcom-mdp4-probe.c
-@@ -62,7 +62,8 @@ typedef struct QcomProbeCommandStream {
-  * Descriptors themselves are always reloaded: guest page-table writes must
-  * remain visible without inventing a new, persistent GPU TLB contract. */
+@@ -58,20 +58,35 @@ typedef struct QcomProbeCommandStream {
+     bool ring;
+ } QcomProbeCommandStream;
+ 
+-/* Cache host RAM mappings for one DRAW_INDX only, including page-table RAM.
+- * Descriptors themselves are always reloaded: guest page-table writes must
+- * remain visible without inventing a new, persistent GPU TLB contract. */
++/* Cache RAM mappings and GPU read translations for one DRAW_INDX.
++ * CP packets can rewrite page tables between draws in the same callback.
++ * Always rewalk descriptors on writes and outside the draw. */
  #define QCOM_DRAW_PAGE_SIZE 4096
 -#define QCOM_DRAW_CACHE_PAGES 128
 +#define QCOM_DRAW_CACHE_PAGES 512
@@ -552,8 +926,10 @@ index bb526f9..75f1fe3 100644
  typedef struct QcomProbeRamPage {
      MemoryRegionCache mapping;
      hwaddr address;
-@@ -70,8 +71,20 @@ typedef struct QcomProbeRamPage {
+     unsigned dirty_start;
      unsigned dirty_end;
++    bool used;
++    bool pinned;
  } QcomProbeRamPage;
  
 +typedef struct QcomProbeVtlbEntry {
@@ -573,7 +949,7 @@ index bb526f9..75f1fe3 100644
  } QcomProbeDrawCache;
  
  struct QcomMdp4ProbeState {
-@@ -91,6 +104,7 @@ struct QcomMdp4ProbeState {
+@@ -91,6 +106,7 @@ struct QcomMdp4ProbeState {
  #endif
      bool damage_scanout;
      QcomProbeDrawCache *draw_cache;
@@ -581,14 +957,27 @@ index bb526f9..75f1fe3 100644
      bool boot_lcdc;
      uint32_t boot_width;
      uint32_t boot_height;
-@@ -260,9 +274,14 @@ static void qcom_probe_ram_page_clear(QcomProbeRamPage *page)
+@@ -171,7 +187,7 @@ struct QcomMdp4ProbeState {
+ #define CP_EVENT_CACHE_FLUSH 6
+ #define CP_EVENT_CACHE_FLUSH_INVALIDATE 22
+ #define CP_MAX_PACKET_WORDS 16384
+-#define CP_CALLBACK_PACKET_BUDGET 256
++#define CP_CALLBACK_PACKET_BUDGET 1024
+ #define CP_DISPATCH_DELAY_NS 1000 /* Decouple doorbells from command execution. */
+ #define CP_WAIT_RETRY_NS 1000000  /* Let the CPU change a pending wait operand. */
+ #define GPU_SMMU_BANK 16
+@@ -260,9 +276,18 @@ static void qcom_probe_ram_page_clear(QcomProbeRamPage *page)
  
  static void qcom_probe_draw_cache_clear(QcomProbeDrawCache *cache)
  {
 -    for (unsigned index = 0; index < QCOM_DRAW_CACHE_PAGES; index++) {
 -        qcom_probe_ram_page_clear(&cache->pages[index]);
 +    for (unsigned index = 0; index < cache->used_page_count; index++) {
-+        qcom_probe_ram_page_clear(&cache->pages[cache->used_pages[index]]);
++        QcomProbeRamPage *page = &cache->pages[cache->used_pages[index]];
++
++        qcom_probe_ram_page_clear(page);
++        page->used = false;
++        page->pinned = false;
 +    }
 +    cache->used_page_count = 0;
 +    for (unsigned index = 0; index < cache->used_vtlb_count; index++) {
@@ -598,15 +987,7 @@ index bb526f9..75f1fe3 100644
  }
  
  static QcomProbeRamPage *qcom_probe_draw_page(QcomMdp4ProbeState *s,
-@@ -271,6 +290,7 @@ static QcomProbeRamPage *qcom_probe_draw_page(QcomMdp4ProbeState *s,
-     hwaddr base = address & ~(hwaddr)(QCOM_DRAW_PAGE_SIZE - 1);
-     QcomProbeRamPage *page;
-     unsigned slot;
-+    bool was_empty;
-     int64_t length;
- 
-     if (!s->draw_cache) {
-@@ -278,12 +298,13 @@ static QcomProbeRamPage *qcom_probe_draw_page(QcomMdp4ProbeState *s,
+@@ -278,12 +303,21 @@ static QcomProbeRamPage *qcom_probe_draw_page(QcomMdp4ProbeState *s,
      }
      /* Mix high address bits so a texture and render target at the same
       * offset in different GPU allocations do not always evict each other. */
@@ -617,21 +998,19 @@ index bb526f9..75f1fe3 100644
          (!write || page->mapping.is_write)) {
          return page;
      }
-+    was_empty = (page->mapping.mrs.mr == NULL);
++    /* Direct texture pointers may still be in use by a row worker.
++     * A colliding page can always take the checked word path instead. */
++    if (page->pinned) {
++        return NULL;
++    }
++    if (!page->used) {
++        s->draw_cache->used_pages[s->draw_cache->used_page_count++] = slot;
++        page->used = true;
++    }
      qcom_probe_ram_page_clear(page);
      length = address_space_cache_init(&page->mapping, &address_space_memory,
                                        base, QCOM_DRAW_PAGE_SIZE, write);
-@@ -295,6 +316,9 @@ static QcomProbeRamPage *qcom_probe_draw_page(QcomMdp4ProbeState *s,
-         qcom_probe_ram_page_clear(page);
-         return NULL;
-     }
-+    if (was_empty) {
-+        s->draw_cache->used_pages[s->draw_cache->used_page_count++] = slot;
-+    }
-     page->address = base;
-     return page;
- }
-@@ -392,29 +416,73 @@ static void qcom_probe_update_mdp_irq(QcomMdp4ProbeState *s)
+@@ -392,29 +426,73 @@ static void qcom_probe_update_mdp_irq(QcomMdp4ProbeState *s)
                   (regs[MDP_INTR_ENABLE / 4] & regs[MDP_INTR_STATUS / 4]) != 0);
  }
  
@@ -724,7 +1103,7 @@ index bb526f9..75f1fe3 100644
          }
          address += chunk;
          data += chunk;
-@@ -466,6 +534,8 @@ static bool qcom_probe_display_update(void *opaque)
+@@ -466,6 +544,8 @@ static bool qcom_probe_display_update(void *opaque)
      DisplaySurface *surface;
      g_autofree uint8_t *row = NULL;
      g_autofree uint32_t *converted = NULL;
@@ -733,7 +1112,7 @@ index bb526f9..75f1fe3 100644
  
      if (!(regs[MDP_LCDC_ENABLE / 4] & 1) ||
          (vig ? (regs[MDP_MIXER_CONFIG / 4] & 0xf) != MDP_VIG1_MIXER0_BASE :
-@@ -511,6 +581,14 @@ static bool qcom_probe_display_update(void *opaque)
+@@ -511,6 +591,14 @@ static bool qcom_probe_display_update(void *opaque)
              }
          }
      }
@@ -748,7 +1127,7 @@ index bb526f9..75f1fe3 100644
      row = g_malloc(source_width * 4);
      converted = g_new(uint32_t, width);
      surface = qemu_console_surface(s->console);
-@@ -530,32 +608,46 @@ static bool qcom_probe_display_update(void *opaque)
+@@ -530,32 +618,46 @@ static bool qcom_probe_display_update(void *opaque)
              MIN((uint64_t)y * s->scanout[0x60 / 4] >> MDP_SCALE_PHASE_BITS,
                  source_height - 1) : y;
  
@@ -812,7 +1191,7 @@ index bb526f9..75f1fe3 100644
          }
          if (!s->damage_scanout || s->scanout_needs_full_update ||
              memcmp(destination, converted, width * sizeof(*converted))) {
-@@ -564,6 +656,7 @@ static bool qcom_probe_display_update(void *opaque)
+@@ -564,6 +666,7 @@ static bool qcom_probe_display_update(void *opaque)
              last_changed = y + 1;
          }
      }
@@ -820,11 +1199,12 @@ index bb526f9..75f1fe3 100644
      if (last_changed > first_changed) {
          qemu_console_update(s->console, 0, first_changed, width,
                                last_changed - first_changed);
-@@ -655,12 +748,59 @@ static void qcom_probe_latch_scanout(QcomMdp4ProbeState *s, uint32_t flush)
+@@ -655,12 +758,67 @@ static void qcom_probe_latch_scanout(QcomMdp4ProbeState *s, uint32_t flush)
      }
  }
  
-+static const uint8_t *qcom_probe_draw_read_page(void *opaque, uint32_t address)
++static const uint8_t *qcom_probe_draw_read_page(void *opaque, uint32_t address,
++                                                 bool pin)
 +{
 +    QcomMdp4ProbeState *s = opaque;
 +    QcomProbeDrawCache *cache = s->draw_cache;
@@ -841,6 +1221,7 @@ index bb526f9..75f1fe3 100644
 +    if (ve->valid && ve->vpage == vpage) {
 +        page = &cache->pages[ve->page_slot];
 +        if (page->mapping.mrs.mr && page->address == ve->paddr) {
++            page->pinned |= pin;
 +            return page->mapping.ptr;
 +        }
 +    }
@@ -858,7 +1239,13 @@ index bb526f9..75f1fe3 100644
 +    ve->paddr = page->address;
 +    ve->page_slot = page - cache->pages;
 +    ve->valid = true;
++    page->pinned |= pin;
 +    return page->mapping.ptr;
++}
++
++static const uint8_t *qcom_probe_texture_page(void *opaque, uint32_t address)
++{
++    return qcom_probe_draw_read_page(opaque, address, true);
 +}
 +
  static bool qcom_probe_gpu_read32(QcomMdp4ProbeState *s, uint32_t address,
@@ -871,7 +1258,7 @@ index bb526f9..75f1fe3 100644
 +        return false;
 +    }
 +    if (s->draw_cache) {
-+        const uint8_t *ptr = qcom_probe_draw_read_page(s, address);
++        const uint8_t *ptr = qcom_probe_draw_read_page(s, address, false);
 +        if (ptr) {
 +            *value = ldl_le_p(ptr + (address & (QCOM_DRAW_PAGE_SIZE - 1)));
 +            return true;
@@ -881,7 +1268,7 @@ index bb526f9..75f1fe3 100644
             qcom_probe_draw_ram32(s, physical, value, false);
  }
  
-@@ -715,17 +855,25 @@ static bool qcom_probe_draw_read_bytes(void *opaque, uint32_t address,
+@@ -715,17 +873,25 @@ static bool qcom_probe_draw_read_bytes(void *opaque, uint32_t address,
          return false;
      }
      while (length) {
@@ -894,7 +1281,7 @@ index bb526f9..75f1fe3 100644
 -        QcomProbeRamPage *page = qcom_probe_draw_page(opaque, physical, false);
 -        if (!page) {
 -            return false;
-+        const uint8_t *ptr = qcom_probe_draw_read_page(opaque, address);
++        const uint8_t *ptr = qcom_probe_draw_read_page(opaque, address, false);
 +
 +        if (ptr) {
 +            memcpy(bytes, ptr + offset, chunk);
@@ -915,7 +1302,7 @@ index bb526f9..75f1fe3 100644
          bytes += chunk;
          address += chunk;
          length -= chunk;
-@@ -949,7 +1097,6 @@ static QcomProbeCommandResult qcom_probe_execute_packet(
+@@ -949,7 +1115,6 @@ static QcomProbeCommandResult qcom_probe_execute_packet(
          return QCOM_CP_DONE;
      case CP_OPCODE_DRAW_INDX: {
          bool a225 = (s->gpu_chip_id & 0xffffff00U) == ADRENO_A225;
@@ -923,15 +1310,15 @@ index bb526f9..75f1fe3 100644
          QcomA2xxDrawContext context = {
              .registers = regs,
              .shader = {s->shader_instructions[0], s->shader_instructions[1]},
-@@ -967,6 +1114,7 @@ static QcomProbeCommandResult qcom_probe_execute_packet(
+@@ -967,6 +1132,7 @@ static QcomProbeCommandResult qcom_probe_execute_packet(
  #endif
              .opaque = s,
              .read_word = qcom_probe_draw_read,
-+            .read_page = qcom_probe_draw_read_page,
++            .read_page = qcom_probe_texture_page,
              .write_word = qcom_probe_draw_write,
              .writable_word = qcom_probe_draw_writable,
              .writable_range = qcom_probe_draw_writable_range,
-@@ -985,7 +1133,7 @@ static QcomProbeCommandResult qcom_probe_execute_packet(
+@@ -985,7 +1151,7 @@ static QcomProbeCommandResult qcom_probe_execute_packet(
                                          "A225 empty context-switch draw");
              return QCOM_CP_DONE;
          }
@@ -940,7 +1327,7 @@ index bb526f9..75f1fe3 100644
  #ifdef CONFIG_DARWIN
          qcom_a2xx_metal_begin_draw(s->metal);
  #endif
-@@ -1010,11 +1158,11 @@ static QcomProbeCommandResult qcom_probe_execute_packet(
+@@ -1010,11 +1176,11 @@ static QcomProbeCommandResult qcom_probe_execute_packet(
                                                  payload[2], payload[4]);
          } else {
              s->draw_cache = NULL;
@@ -954,7 +1341,7 @@ index bb526f9..75f1fe3 100644
          if (!success) {
              if (s->draw_failure != context.failure ||
                  s->draw_failure_detail != context.failure_detail) {
-@@ -1456,6 +1604,7 @@ static void qcom_mdp4_probe_init(Object *obj)
+@@ -1456,6 +1622,7 @@ static void qcom_mdp4_probe_init(Object *obj)
      QcomMdp4ProbeState *s = QCOM_MDP4_PROBE(obj);
      SysBusDevice *busdev = SYS_BUS_DEVICE(obj);
  
@@ -962,7 +1349,7 @@ index bb526f9..75f1fe3 100644
      s->command_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                     qcom_probe_process_ring, s);
      s->display_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
-@@ -1489,6 +1638,7 @@ static void qcom_mdp4_probe_finalize(Object *obj)
+@@ -1489,6 +1656,7 @@ static void qcom_mdp4_probe_finalize(Object *obj)
  #endif
      timer_free(s->command_timer);
      timer_free(s->display_timer);
@@ -971,7 +1358,7 @@ index bb526f9..75f1fe3 100644
          g_free(s->banks[i].registers);
      }
 diff --git a/include/hw/display/qcom-adreno-a2xx.h b/include/hw/display/qcom-adreno-a2xx.h
-index 51c76cd..4bcdcd3 100644
+index 51c76cde..4bcdcd36 100644
 --- a/include/hw/display/qcom-adreno-a2xx.h
 +++ b/include/hw/display/qcom-adreno-a2xx.h
 @@ -25,6 +25,8 @@ typedef struct QcomA2xxDrawContext {

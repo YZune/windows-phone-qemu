@@ -14,3 +14,4 @@ lumia800-perf.patch
 adreno-perf.patch
 sd-read-cache.patch
 tcg-darwin-jit-cache.patch
+lumia820-draw-visibility.patch
