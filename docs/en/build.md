@@ -27,7 +27,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
   python3.12 emulator/qemu/build.py /tmp/wp-qemu-build --metal
 ```
 
-This produces `runtime/pc-bios/qcom-adreno-a2xx.metallib`. To select it, use `./launchers/qcdx-9513-metal.command` or `./launchers/lumia820.command --metal`.
+This produces `runtime/pc-bios/qcom-adreno-a2xx.metallib`. To select it, use `./launchers/qcdx-9513-metal.command` or pass `--metal` to either Lumia 820 launcher.
 
 ## Verify the build
 
@@ -35,10 +35,10 @@ This produces `runtime/pc-bios/qcom-adreno-a2xx.metallib`. To select it, use `./
 runtime/qemu-system-arm-wp --version
 python3.12 tests/mdp4.py
 python3.12 tests/adreno225.py
-python3.12 -m unittest discover -s tests
+python3.12 -m unittest discover -s tests -v
 ```
 
-The first two Python tests exercise MDP4 display commits and Adreno 225 context switching through QEMU’s qtest interface. They run without guest firmware. Set `WP8_TEST_QEMU` to test an emulator installed elsewhere. The unittest suite checks the launchers and documentation using only Python.
+The hardware tests use QEMU’s qtest interface without guest firmware. They cover MDP4 display commits, Adreno 225 context switches, vertex offsets, address translation, texture sampling and blending. Set `WP8_TEST_QEMU` to test a build installed elsewhere. The unittest suite checks the launchers, documentation and XAP installer. Install a C compiler to run the guest service tests.
 
 ## Start a guest and inspect its screen
 

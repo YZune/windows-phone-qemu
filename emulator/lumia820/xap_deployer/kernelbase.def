@@ -1,0 +1,14 @@
+LIBRARY kernelbase.dll
+EXPORTS
+    CloseHandle
+    CreateFileW
+    DeleteFileW
+    FlushFileBuffers
+    GetFileAttributesW
+    GetFileTime
+    GetLastError
+    GetVolumeNameForVolumeMountPointW
+    ReadFile
+    SetFilePointer
+    Sleep
+    WriteFile

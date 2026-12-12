@@ -3,6 +3,7 @@
 """Start a Windows Phone 8 or 8.1 guest in an isolated disk overlay on macOS."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -48,9 +49,15 @@ def launch(args):
         ssdt = FIRMWARE / "qcdx-8070.aml"
         title = "Windows Phone 8 — build 9513"
         clock = "2011-09-07T12:00:00"
-    configured = not args.fresh and overlay.is_file()
-    if configured:
-        disk, image_format = overlay, "qcow2"
+    if args.disk is not None:
+        if args.fresh:
+            raise ValueError("Cannot combine --disk with --fresh / 不能同时使用 --disk 和 --fresh")
+        disk = args.disk.resolve()
+        configured = True
+    else:
+        configured = not args.fresh and overlay.is_file()
+        if configured:
+            disk, image_format = overlay, "qcow2"
     bios = FIRMWARE / "QEMU_EFI-qcdx.fd"
     nvram = FIRMWARE / "nvram.fd"
     if retail and os.environ.get("WP8_RETAIL_NVRAM"):
@@ -63,6 +70,11 @@ def launch(args):
         if not path.is_file():
             guide = "lumia820" if retail else "qcdx-9513"
             raise ValueError(f"Missing input / 缺少启动文件 {path} (docs/en/{guide}.md, docs/zh-CN/{guide}.md)")
+    if args.disk is not None:
+        info = json.loads(subprocess.check_output([qemu_img, "info", "--output=json", disk]))
+        image_format = info.get("format") if isinstance(info, dict) else None
+        if image_format not in ("raw", "qcow2", "vpc"):
+            raise ValueError(f"Unsupported --disk format / 不支持的磁盘格式 {image_format!r} ({disk})")
 
     runs = ROOT / "runs"
     runs.mkdir(exist_ok=True)
@@ -133,6 +145,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", choices=("9513", "820", "820-wp81"))
     parser.add_argument("--fresh", action="store_true", help="Use the original disk as the overlay base")
+    parser.add_argument("--disk", type=Path, help="Use a custom raw, qcow2 or VHD disk as the backing image")
     parser.add_argument("--headless", action="store_true", help="Run without the Cocoa window")
     parser.add_argument("--metal", action="store_true", help="Use the experimental Metal renderer")
     try:

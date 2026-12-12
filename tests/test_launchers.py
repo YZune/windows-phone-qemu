@@ -62,7 +62,13 @@ class LauncherTests(unittest.TestCase):
             path.touch()
         # Record the arguments at the same process boundary as the actual tools.
         tools = {
-            "qemu-img": 'from pathlib import Path\nPath(sys.argv[-1]).write_text(json.dumps(sys.argv[1:]))',
+            "qemu-img": """from pathlib import Path
+disk = Path(sys.argv[-1])
+if sys.argv[1:3] == ["info", "--output=json"]:
+    print(disk.read_text())
+else:
+    assert sys.argv[1] == "create"
+    disk.write_text(json.dumps(sys.argv[1:]))""",
             "qemu-system-arm-wp": 'print(json.dumps([sys.argv[1:], os.environ.get("WP8_COCOA_NAVIGATION")]))',
         }
         for name, code in tools.items():
@@ -117,10 +123,37 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual((fmt, base, navigation), ("qcow2", overlay, "retail"))
         self.assertIn("shift=2", qemu)
         self.assertIn("qcom-mdp4-probe.gpu-chip-id=0x02020005", qemu)
+        custom = self.root / "runtime/custom dev disk.qcow2"
+        custom.write_text(json.dumps({"format": "qcow2"}))
+        qemu, navigation, fmt, base = self.session(entry, "disk.qcow2", "--disk", str(custom))
+        self.assertEqual((fmt, base, navigation), ("qcow2", custom, "retail"))
+        self.assertIn("shift=2", qemu)
+        conflict = self.invoke(entry, "--fresh", "--disk", str(custom), check=False)
+        self.assertEqual(conflict.returncode, 1)
         qemu, navigation, fmt, base = self.session(entry, "disk.qcow2", "--fresh", "--headless")
         self.assertEqual((fmt, base.name, navigation), ("raw", "lumia820-stock.raw", None))
         self.assertNotIn("-icount", qemu)
         self.assertIn("-no-reboot", qemu)
+
+    def test_custom_disk_uses_probed_format_instead_of_extension(self):
+        self.install_wp8_fixtures()
+        for filename, actual in (("dev.raw", "qcow2"), ("dev.qcow2", "raw"), ("dev", "vpc")):
+            with self.subTest(filename=filename):
+                custom = self.root / filename
+                custom.write_text(json.dumps({"format": actual}))
+                _, _, fmt, base = self.session("lumia820.command", "disk.qcow2", "--disk", custom)
+                self.assertEqual((fmt, base), (actual, custom))
+                self.assertEqual(json.loads(custom.read_text()), {"format": actual})
+
+    def test_bad_custom_disk_does_not_create_a_session(self):
+        self.install_wp8_fixtures()
+        custom = self.root / "dev.qcow2"
+        for info in ('{"format": "vmdk"}', '{}', '[]', 'invalid JSON'):
+            with self.subTest(info=info):
+                custom.write_text(info)
+                result = self.invoke("lumia820.command", "--disk", custom, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertFalse((self.root / "runs").exists())
 
     def test_820_wp81_isolated_media_and_guest_reset(self):
         self.install_wp8_fixtures()

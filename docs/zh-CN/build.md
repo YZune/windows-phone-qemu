@@ -27,7 +27,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
   python3.12 emulator/qemu/build.py /tmp/wp-qemu-build --metal
 ```
 
-着色器安装在 `runtime/pc-bios/qcom-adreno-a2xx.metallib`。使用 `./launchers/qcdx-9513-metal.command` 或 `./launchers/lumia820.command --metal` 启用。
+着色器安装在 `runtime/pc-bios/qcom-adreno-a2xx.metallib`。可用 `./launchers/qcdx-9513-metal.command` 启用，也可给任一 Lumia 820 启动器传入 `--metal`。
 
 ## 验证构建
 
@@ -35,10 +35,10 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
 runtime/qemu-system-arm-wp --version
 python3.12 tests/mdp4.py
 python3.12 tests/adreno225.py
-python3.12 -m unittest discover -s tests
+python3.12 -m unittest discover -s tests -v
 ```
 
-前两项 Python 测试直接通过 QEMU 的 qtest 接口验证 MDP4 显示提交和 Adreno 225 上下文切换，均可在没有客体固件时运行。设置 `WP8_TEST_QEMU` 可测试安装在其他位置的模拟器。unittest 套件只依赖 Python，用于检查启动器和文档。
+硬件测试通过 QEMU 的 qtest 接口运行，无需客体固件，覆盖 MDP4 显示提交、Adreno 225 上下文切换、顶点偏移、地址翻译、纹理采样和混合。设置 `WP8_TEST_QEMU` 可测试安装在其他位置的模拟器。unittest 套件检查启动器、文档和 XAP 安装器，客体部署服务的测试需要 C 编译器。
 
 ## 启动客体和查看画面
 

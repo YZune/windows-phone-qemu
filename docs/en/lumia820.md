@@ -36,7 +36,29 @@ Place your configured overlay at `runtime/lumia820-configured.qcow2` and keep it
 
 Use the mouse to tap or drag on the `480 × 800` touchscreen. The Cocoa window shows three navigation buttons in both `--fresh` and configured sessions. The buttons use the guest’s built-in HID-over-I²C driver. **Esc** goes back, **F2** opens Start, and **F3** opens Search.
 
-Each launch creates a separate disk layer and NVRAM copy under `runs/`. With `--fresh`, the new layer uses `guest/images/lumia820-stock.raw`. Add `--headless` for QMP inspection, or `--metal` to try the experimental renderer after building the shader. [Optional Metal renderer](build.md#optional-metal-renderer-for-windows-phone-8) · [QMP commands](build.md#start-a-guest-and-inspect-its-screen)
+Each launch creates a separate disk layer and NVRAM copy under `runs/`. With `--fresh`, the new layer uses `guest/images/lumia820-stock.raw`. Pass `--disk <path>` to use a custom configured disk or overlay, `--headless` for QMP inspection, or `--metal` to try the experimental renderer after building the shader. [Optional Metal renderer](build.md#optional-metal-renderer-for-windows-phone-8) · [QMP commands](build.md#start-a-guest-and-inspect-its-screen)
+
+## Install self-compiled XAP packages (WP 8.0)
+
+Use a configured Lumia 820 `8.0.9903.10` disk and 1–32 trusted, self-compiled WP 7.1 or WP 8.0 XAPs with distinct ProductIDs. The installer checks the stock 9903 DSDT. It works on a private copy, leaving the input and its backing chain unchanged. Use a **new** `.qcow2` path outside `guest/` for each output. The launcher probes the actual disk format with `qemu-img`.
+
+Install Python 3.11+, LLVM with `lld-link`, `libhivex` and the three NTFS utilities `ntfsfix`, `ntfscp` and `ntfscat`. The installer builds the ARMv7 service in a temporary directory by default. Set `WP8_LLVM_BIN` to select a toolchain or pass `--deployer` with a template built from the current sources. For dependencies outside `/opt/homebrew` and `/usr/local`, specify `--hivex-lib` and `--ntfs-bin` or set `WP8_HIVEX_LIB` and `WP8_NTFS_BIN`. An invalid selection stops the installation.
+
+```sh
+python3.12 emulator/lumia820/install_xap.py \
+  --disk runtime/lumia820-configured.qcow2 \
+  --output runtime/lumia820-dev.qcow2 \
+  path/to/MyApp.xap
+./launchers/lumia820.command --disk runtime/lumia820-dev.qcow2
+```
+
+**Keep the output for offline development.** It has BCD `nointegritychecks` and `testsigning` enabled, `DeveloperUnlockState=1` and a privileged `WP8XapDeployer` service. The host binds each package's manifest ProductID and SHA-256 to one batch. The service verifies the staged copies and only requests those packages from `PacManSvc`. It leaves unrelated XAPs in Documents alone. The batch log prevents a repeat on reboot.
+
+The installer boots the guest headlessly and waits up to 120 seconds. Increase `--timeout` for slower boots or larger batches. Before publishing the disk, it checks the batch log and compares each installed manifest with the input XAP. With `--stage-only`, the disk contains a pending request. Each new session based on that disk processes the request on first boot, without host verification.
+
+In testing on `8.0.9903.10`, both a self-compiled WP 8.0 XAP (`Pocket Counter`) and a WP 7.1 XAP (`Diag Counter`) deployed offline in a single pass, persisted across cold boot, appeared in the app list, launched into their Silverlight UI, and responded to touch input (`0` → `1` → `2`).
+
+<a href="../screenshots/lumia820-9903-xap.png"><img src="../screenshots/lumia820-9903-xap.png" height="300" alt="Self-compiled Pocket Counter XAP running on Lumia 820 WP 8.0 after two button taps showing 2"></a>
 
 ## Windows Phone 8.1 Lumia Cyan
 
