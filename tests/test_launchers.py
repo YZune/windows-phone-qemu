@@ -29,7 +29,7 @@ class LauncherTests(unittest.TestCase):
                               capture_output=True, check=check, timeout=10)
 
     def test_help_and_missing_inputs(self):
-        entries = {"lumia800-wp78", "lumia800-tango", "lumia800-probe", "lumia820",
+        entries = {"lumia800-wp78", "lumia800-tango", "lumia800-probe", "lumia820", "lumia820-wp81",
                    "qcdx-9513", "qcdx-9513-metal"}
         self.assertEqual({p.stem for p in (self.root / "launchers").glob("*.command")}, entries)
         for name in sorted(entries):
@@ -119,6 +119,29 @@ class LauncherTests(unittest.TestCase):
         qemu, navigation, fmt, base = self.session(entry, "disk.qcow2", "--fresh", "--headless")
         self.assertEqual((fmt, base.name, navigation), ("raw", "lumia820-stock.raw", None))
         self.assertNotIn("-icount", qemu)
+        self.assertIn("-no-reboot", qemu)
+
+    def test_820_wp81_isolated_media_and_guest_reset(self):
+        self.install_wp8_fixtures()
+        (self.root / "runtime/lumia820-configured.qcow2").touch()
+        disk = self.root / "guest/images/lumia820-wp81-stock.raw"
+        ssdt = self.root / "guest/firmware/rm825-12393-qcdx-input.aml"
+        disk.touch()
+        ssdt.touch()
+        entry = "lumia820-wp81.command"
+        qemu, navigation, fmt, base = self.session(entry, "disk.qcow2")
+        self.assertEqual((fmt, base, navigation), ("raw", disk, "retail"))
+        self.assertIn("qcom-mdp4-probe.gpu-chip-id=0x02020500", qemu)
+        self.assertIn(f"winrt-qcdx-ssdt={ssdt}", qemu[qemu.index("-M") + 1].split(","))
+        self.assertNotIn("-no-reboot", qemu)
+        overlay = self.root / "runtime/lumia820-wp81-configured.qcow2"
+        overlay.touch()
+        qemu, _, fmt, base = self.session(entry, "disk.qcow2")
+        self.assertEqual((fmt, base), ("qcow2", overlay))
+        self.assertIn("qcom-mdp4-probe.gpu-chip-id=0x02020500", qemu)
+        self.assertNotIn("-icount", qemu)
+        _, _, fmt, base = self.session(entry, "disk.qcow2", "--fresh")
+        self.assertEqual((fmt, base), ("raw", disk))
 
 
 if __name__ == "__main__":

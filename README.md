@@ -17,11 +17,12 @@ Run Nokia Lumia 800 and Lumia 820 retail firmware, or a FLUID8660 development im
 | Lumia 800 RM-801 · 7.5 Tango (8773) and 7.8 (8862) | Both retail kernels reach setup and Start. Touch, navigation keys, Simplified Chinese and reboot with the same eMMC were tested. The graphical session uses a separate CERF process. | [Lumia 800 guide](docs/en/lumia800.md) |
 | FLUID8660 / QCDX · 8.0.9513.258 | Start, scrolling the app list and Calculator work. The optional navigation service handles Back and Start. The Shell acknowledges Search, but opening the search page is unverified. | [Build 9513 guide](docs/en/qcdx-9513.md) |
 | Lumia 820 RM-825 · 8.0.9903.10 | The stock disk reaches setup and stops offline at Nokia warranty registration. On a disk configured with `SkipOOBE` after bundled apps finished installing, Start, Calculator and all three navigation keys worked in testing. Some Adreno drawing can still freeze the display. | [Lumia 820 guide](docs/en/lumia820.md) |
+| Lumia 820 RM-825 · 8.10.12393.890 (Lumia Cyan) | The stock disk completed offline setup and reached Start. A configured disk booted back to Start in Cocoa. The app list, Settings, Calculator and Action Center opened in testing. | [Lumia Cyan guide](docs/en/lumia820.md#windows-phone-81-lumia-cyan) |
 | Windows Phone 8 SDK · x86 8.0.9903.10 | The SDK image reaches Start using stock PC emulation. | [SDK x86 guide](docs/en/sdk-x86.md) |
 
 ## Quick start
 
-Install the Apple command line tools (`xcode-select --install`) if needed. For the three ARM guests, run the following from the repository root. The build downloads five pinned source archives. The two hardware tests can run as soon as QEMU is built. [Build options, Metal and QMP](docs/en/build.md)
+Install the Apple command line tools (`xcode-select --install`) if needed. For the ARM guests, run the following from the repository root. The build downloads five pinned source archives. The two hardware tests can run as soon as QEMU is built. [Build options, Metal and QMP](docs/en/build.md)
 
 ```sh
 brew install python@3.12 ninja pkgconf glib pixman libpng libslirp

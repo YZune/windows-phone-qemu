@@ -1,4 +1,4 @@
-# Nokia Lumia 820（RM-825）· Windows Phone 8 零售版
+# Nokia Lumia 820（RM-825）· Windows Phone 8 与 8.1 零售版
 
 [项目首页](../../README.zh-CN.md) · [English](../en/lumia820.md)
 
@@ -37,3 +37,26 @@ python3.12 emulator/lumia820/prepare_ssdt.py guest/images/lumia820-stock.raw \
 用鼠标点击或拖动 `480 × 800` 的模拟触屏。`--fresh` 和已配置会话的 Cocoa 窗口均显示三枚导航键，按键由客体内置的 HID-over-I²C 驱动处理。**Esc** 返回，**F2** 打开开始页，**F3** 打开搜索页。
 
 每次启动都会在 `runs/` 下创建独立写入层和 NVRAM 副本。使用 `--fresh` 时，新写入层基于 `guest/images/lumia820-stock.raw`。`--headless` 用于 QMP 检查，编译着色器后可加 `--metal` 尝试实验性渲染。[可选 Metal 渲染](build.md#windows-phone-8-的可选-metal-渲染) · [QMP 命令](build.md#启动客体和查看画面)
+
+## Windows Phone 8.1 Lumia Cyan
+
+使用香港零售版 RM-825 `3051.50009.1424.0007` FFU，产品代码为 `059Q862`。系统版本为 `8.10.12393.890`。该 FFU 的 SHA-256 为 `d1e3f1937fed612dfd150e977e438bb3f4b08c40a7c34bb81504ed429998888b`。按当前补丁序列构建 QEMU，沿用上文的 QCDX UEFI 和 NVRAM。[构建 QEMU](build.md) · [微软 Lumia Cyan 发布公告](https://blogs.windows.com/devices/2014/07/15/lumia-cyan-update/)
+
+安装 `acpica`，将 FFU 放入 `downloads/retail-wp81/`，再从仓库根目录执行以下命令。SSDT 由这份固件自己的 DSDT 生成。
+
+```sh
+python3.12 emulator/lumia820/unpack_ffu.py \
+  downloads/retail-wp81/RM825_3051.50009.1424.0007_RETAIL_apac_hong_kong_210_07_442716_prd_signed.ffu \
+  guest/images/lumia820-wp81-stock.raw
+python3.12 emulator/lumia820/prepare_ssdt.py guest/images/lumia820-wp81-stock.raw \
+  guest/firmware/rm825-12393-qcdx-input.aml
+./launchers/lumia820-wp81.command --fresh
+```
+
+首次启动会写入刷机后的初始化标记，并自动重启一次。在设置中跳过 Wi-Fi，选择稍后登录 Microsoft 帐户，并保持会话运行直到预装应用安装完成。最后询问是否开启行动数据时选择「否」，即可离线进入主屏。
+
+<a href="../screenshots/lumia820-12393-start.png"><img src="../screenshots/lumia820-12393-start.png" height="300" alt="离线完成 Lumia Cyan 首次设置后的繁体中文磁贴主屏"></a>
+
+如需复用设置，关闭客体后将会话的 `disk.qcow2` 复制到 `runtime/lumia820-wp81-configured.qcow2`，并让它引用的后端磁盘保留在原路径。之后用 `./launchers/lumia820-wp81.command` 启动时，会在已配置磁盘之上创建新的写入层。两种磁盘均启用 SDHCI DMA 和实时 TCG。会话写入层和 NVRAM 副本位于 `runs/820-wp81-*/guest/`。
+
+默认的软件渲染和实验性 `--metal` 模式均从已配置磁盘进入了主屏。两种模式都能通过触控打开应用列表和计算器，输入 `6 × 7` 后显示 `42`。**Esc** 可返回应用列表，**F2** 可回到主屏。离线测试中，**F3** 显示了搜索载入画面。部分会话运行一段时间后，输入未引发可见的画面更新。

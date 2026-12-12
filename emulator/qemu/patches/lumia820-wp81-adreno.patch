@@ -1,0 +1,65 @@
+Support the Adreno 225 shader path used by Lumia Cyan.
+
+The guest uses CNDGTEv and RECIP_IEEE in its compositor.
+Preserve the signed infinity from RECIP_IEEE in a temporary
+and use legacy zero multiplication for MULv, so zero times
+an infinite reciprocal returns zero.
+
+Instruction reference: https://github.com/xenia-project/xenia/blob/master/src/xenia/gpu/ucode.h
+
+diff --git a/hw/display/qcom-adreno-a2xx.c b/hw/display/qcom-adreno-a2xx.c
+--- a/hw/display/qcom-adreno-a2xx.c
++++ b/hw/display/qcom-adreno-a2xx.c
+@@ -557,6 +557,7 @@
+     unsigned opcode = (instruction[2] >> 24) & 31;
+     unsigned scalar_opcode = first >> 26;
+     bool sets_address = scalar_opcode == 23 || scalar_opcode == 24;
++    bool vector_uses_source3 = opcode == 11 || opcode == 13;
+     bool exported = first & (1U << 15);
+     unsigned destination = first & 63;
+     unsigned scalar_destination = (first >> 8) & 63;
+@@ -583,7 +584,7 @@
+     if ((vector_mask &&
+          (!a2xx_alu_source(context, invocation, stage, instruction, 2, source1) ||
+           !a2xx_alu_source(context, invocation, stage, instruction, 1, source2))) ||
+-        (((vector_mask && opcode == 11) || scalar_mask || sets_address) &&
++        (((vector_mask && vector_uses_source3) || scalar_mask || sets_address) &&
+          !a2xx_alu_source(context, invocation, stage, instruction, 0, source3))) {
+         return false;
+     }
+@@ -616,7 +617,9 @@
+         if (first & (1U << 25)) {
+             scalar = CLAMP(scalar, 0, 1);
+         }
+-        if (!isfinite(scalar)) {
++        /* RECIP_IEEE can produce signed infinity in a temporary. */
++        if (!isfinite(scalar) &&
++            !(scalar_opcode == 19 && !exported && isinf(scalar))) {
+             return a2xx_fail(context, "nonfinite scalar ALU", first >> 26);
+         }
+     }
+@@ -628,7 +631,12 @@
+     for (unsigned component = 0; vector_mask && component < 4; component++) {
+         switch (opcode) {
+         case 0: result[component] = source1[component] + source2[component]; break;
+-        case 1: result[component] = source1[component] * source2[component]; break;
++        case 1:
++            /* Legacy shader multiplication returns +0 for a zero operand. */
++            result[component] = source1[component] == 0.0f ||
++                                source2[component] == 0.0f ? 0.0f :
++                                source1[component] * source2[component];
++            break;
+         case 2:
+             result[component] = a2xx_max(source1[component],
+                                           source2[component]);
+@@ -639,6 +647,10 @@
+             break;
+         case 11: result[component] = source1[component] * source2[component] +
+                                       source3[component]; break;
++        case 13: /* CNDGTEv */
++            result[component] = source1[component] >= 0.0f ?
++                                source2[component] : source3[component];
++            break;
+         case 15:
+         case 16: result[component] = dot; break;
+         default: return a2xx_fail(context, "vector ALU opcode", opcode);

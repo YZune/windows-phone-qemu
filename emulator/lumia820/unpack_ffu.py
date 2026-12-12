@@ -75,13 +75,16 @@ def unpack(ffu, output):
         manifest = read_exact(src, manifest_size).split(b"\0", 1)[0].decode("utf-8")
         entries = dict(line.split("=", 1) for line in manifest.splitlines() if "=" in line)
         fields = {name.strip(): value.strip() for name, value in entries.items()}
-        if fields["DevicePlatformID"] != "Nokia.MSM8960.P5174":
+        platform = fields.get("DevicePlatformID", fields.get("DevicePlatformId0"))
+        if platform != "Nokia.MSM8960.P5174":
             raise ValueError("Expected Lumia 820 retail platform")
         sector = int(fields["SectorSize"])
         disk_bytes = int(fields["MinSectorCount"]) * sector
         store = align(src.tell(), chunk)
         src.seek(store)
         header = struct.unpack("<IHHHH192s11I", read_exact(src, 248))
+        if header[5].split(b"\0", 1)[0] != platform.encode("ascii"):
+            raise ValueError("FFU store platform disagrees with the manifest")
         block_size, count, write_len, validate_count, validate_len, *_ = header[6:]
         if block_size != chunk or validate_count or validate_len or disk_bytes % block_size:
             raise ValueError("Unexpected store layout")
@@ -128,7 +131,7 @@ def unpack(ffu, output):
         src.seek(0)
         return dict(
             input=ffu.name, input_sha256=file_digest(src, "sha256").hexdigest(),
-            platform=fields["DevicePlatformID"],
+            platform=platform,
             description=next(line.split(":", 1)[1].strip() for line in manifest.splitlines() if line.startswith("Description:")),
             verified_chunk_hashes=hash_size // 32, catalog_sha256=sha256(catalog).hexdigest(),
             logical_disk_bytes=disk_bytes, sector_bytes=sector,

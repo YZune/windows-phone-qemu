@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Start a Windows Phone 8 guest in an isolated disk overlay on macOS."""
+"""Start a Windows Phone 8 or 8.1 guest in an isolated disk overlay on macOS."""
 
 import argparse
 import os
@@ -16,17 +16,25 @@ IMAGES = ROOT / "guest/images"
 
 
 def launch(args):
-    retail = args.profile == "820"
+    wp81 = args.profile == "820-wp81"
+    retail = args.profile in ("820", "820-wp81")
     qemu = RUNTIME / "qemu-system-arm-wp"
     legacy = RUNTIME / ("qemu-system-arm-lumia820" if retail else "qemu-system-arm-navigation")
-    if not qemu.is_file() and legacy.is_file():
+    if not wp81 and not qemu.is_file() and legacy.is_file():
         qemu = legacy
     qemu_img = RUNTIME / "qemu-img"
     for tool in (qemu, qemu_img):
         if not os.access(tool, os.X_OK) or not tool.is_file():
             raise ValueError(f"Missing executable / 缺少可执行文件 {tool} (docs/en/build.md, docs/zh-CN/build.md)")
 
-    if retail:
+    if wp81:
+        disk = IMAGES / "lumia820-wp81-stock.raw"
+        image_format = "raw"
+        overlay = RUNTIME / "lumia820-wp81-configured.qcow2"
+        ssdt = FIRMWARE / "rm825-12393-qcdx-input.aml"
+        title = "Lumia 820 — WP8.1 Retail 12393"
+        clock = "2014-08-15T12:00:00"
+    elif retail:
         disk = IMAGES / "lumia820-stock.raw"
         image_format = "raw"
         overlay = RUNTIME / "lumia820-configured.qcow2"
@@ -78,9 +86,12 @@ def launch(args):
         command += ["-global", "qcom-mdp4-probe.gpu-chip-id=0x02020500"]
         for prop in ("hid-over-i2c=on", "x-offset=0", "y-offset=0", "invert-y=off"):
             command += ["-global", f"qcom-msm8660-input.{prop}"]
-        if configured:
+        if configured and not wp81:
             command += ["-icount", "shift=2"]
-        command += ["-no-reboot", "-no-shutdown"]
+        # Cyan's first boot writes the post-flash marker and resets the VM.
+        if not wp81:
+            command += ["-no-reboot"]
+        command += ["-no-shutdown"]
     else:
         command += ["-global", "qcom-mdp4-probe.upload-endian-workaround=on",
                     "-device", "usb-kbd,id=kbd,port=1,msos-desc=off,windows-phone=on",
@@ -117,7 +128,7 @@ def launch(args):
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("profile", choices=("9513", "820"))
+    parser.add_argument("profile", choices=("9513", "820", "820-wp81"))
     parser.add_argument("--fresh", action="store_true", help="Use the original disk as the overlay base")
     parser.add_argument("--headless", action="store_true", help="Run without the Cocoa window")
     parser.add_argument("--metal", action="store_true", help="Use the experimental Metal renderer")

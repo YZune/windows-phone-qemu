@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Build the QEMU SSDT from the DSDT in a locally restored RM-825 9903 disk."""
+"""Build the QEMU SSDT from a locally restored RM-825 retail disk."""
 
 import argparse
 from hashlib import sha256
@@ -11,8 +11,10 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 DSDT_OFFSET = 0x0340A000
-DSDT_SIZE = 0x12F3C
-DSDT_SHA256 = "008106bc38108c966438ee483d430be6f635eb1a40aea903795c8b7bbaeffbf2"
+DSDT_SHA256 = {
+    0x12F3C: "008106bc38108c966438ee483d430be6f635eb1a40aea903795c8b7bbaeffbf2",
+    0x131EE: "81d34b5d383cdfa239b3d5759e1dde5051048b4052f2bad2478110cd2c4c61a4",
+}
 
 
 def device(asl, name):
@@ -63,9 +65,13 @@ def display_device(gpu):
 def build(disk, output):
     with disk.open("rb") as source:
         source.seek(DSDT_OFFSET)
-        dsdt = source.read(DSDT_SIZE)
-    if sha256(dsdt).hexdigest() != DSDT_SHA256:
-        raise ValueError("Expected the DSDT from RM-825 retail firmware 1232.2109.1242.1001")
+        header = source.read(8)
+        size = int.from_bytes(header[4:], "little")
+        if header[:4] != b"DSDT" or size not in DSDT_SHA256:
+            raise ValueError("Expected an RM-825 retail DSDT (9903 or 12393)")
+        dsdt = header + source.read(size - len(header))
+    if sha256(dsdt).hexdigest() != DSDT_SHA256[size]:
+        raise ValueError("RM-825 retail DSDT checksum mismatch")
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as name:
         work = Path(name)

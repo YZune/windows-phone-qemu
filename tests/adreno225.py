@@ -83,6 +83,31 @@ def setup_linear_target(qtest, vertices, vertex_bytes, surface):
         qtest(f'writel {GPU + register * 4:#x} {value:#x}')
 
 
+def check_shader(qtest):
+    vertices = 0x1000
+    surface = 0x2000
+    write_floats(qtest, RAM + vertices, [0, 0, 4, 0, 0, 4])
+    setup_linear_target(qtest, vertices, 24, surface)
+    # C0 supplies zero, C1 covers all three comparisons with zero,
+    # and C2 supplies the color selected by nonnegative lanes.
+    write_floats(qtest, GPU + 0x4000 * 4, [0, 0, 0, 0, -1, 0, 1, -1, .25, .5, .75, .25])
+    pixel_shader = [
+        0x3001, 0x2000, 0,       # EXEC_END: three ALU instructions.
+        0x4c800100, 0, 0,        # RECIP_IEEE R1.w = 1 / C0.w.
+        0x000f0002, 0, 0x41000100,  # MULv R2 = C0 * R1.
+        0x000f8000, 0, 0x2d010202,  # CNDGTEv exports C2 or R2 per lane.
+    ]
+    for visibility in (0, 0x200):
+        qtest(f'writel {RAM + surface:#x} 0')
+        draw = [RECT[0], 0, RECT[2] | visibility, 3]
+        commands = [*upload_shader(0, VERTEX_SHADER), *upload_shader(1, pixel_shader),
+                    *draw, *MARKER]
+        submit(qtest, commands, len(commands), MARKER[-1])
+        pixel = qtest(f'readl {RAM + surface:#x}')
+        assert pixel == 0x00bf8000, (hex(visibility), hex(pixel))
+    print('A225 shader selects RGBA lanes and renders zero times an infinite reciprocal')
+
+
 def check(qtest):
     initialize(qtest)
     bin_data = [0xc0022f00, 0x20400000, 0x20401000, 1]
@@ -94,6 +119,7 @@ def check(qtest):
     invalid_draw = [*empty_draw[:3], 3, *empty_draw[4:]]
     submit(qtest, bin_data + invalid_draw + MARKER, 4, 0)
     print('A drawing packet with indices remains pending at its own read pointer')
+    check_shader(qtest)
 
 
 def check_remap(qtest):
